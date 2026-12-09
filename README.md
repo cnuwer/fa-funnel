@@ -6,14 +6,18 @@ fa-funnel is an independent tool for people who feed FlightAware with PiAware. I
 
 ## Quick start
 
-On a receiver running PiAware and a decoder with a Beast output on port 30005, such as readsb, clone this repository (or download `fa-funnel.py` and `fa-funnel.service`) and run these commands in its folder. It needs Python 3.8 or later and nothing else.
+On a receiver running PiAware and a decoder with a Beast output on port 30005, such as readsb, run these commands. fa-funnel needs Python 3.8 or later and nothing else.
 
 ```
+git clone https://github.com/cnuwer/fa-funnel.git
+cd fa-funnel
 sudo install -m 755 fa-funnel.py /usr/local/bin/fa-funnel
 sudo install -m 644 fa-funnel.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now fa-funnel
 ```
+
+Without git, install it with `sudo apt install git`, or download `fa-funnel.py` and `fa-funnel.service` from the [latest release](https://github.com/cnuwer/fa-funnel/releases/latest) and run the four `sudo` lines in the folder that holds them.
 
 Then open `http://<receiver>:8091/` in a browser. Options, the two-receiver comparison, updating and removal are covered under Install, check and remove and Comparing two receivers below.
 
@@ -444,7 +448,7 @@ The filtering fa-funnel does capture is PiAware's own. Because it runs the same 
 
 fa-funnel is one Python script (`fa-funnel.py`, standard library only, Python 3.8 or later) and one systemd unit (`fa-funnel.service`). It needs a decoder with a Beast output on port 30005 and a running PiAware. It changes nothing in readsb, PiAware or graphs1090.
 
-Get both files from the GitHub repository, by cloning it or downloading the two files, then run these commands in the folder that holds them:
+Get both files from the [GitHub repository](https://github.com/cnuwer/fa-funnel), by cloning it or downloading the two files, then run these commands in the folder that holds them:
 
 1. Install and start it:
 
@@ -467,6 +471,8 @@ The service runs as PiAware's `piaware` user, with read access to the system log
 Options go in `/etc/default/fa-funnel`, all on one line, for example `FA_FUNNEL_OPTS="--peer http://otherbox:8091 --keep-days 90"`; restart the service after changing it. The options are `--port` (default 8091), `--listen` (default all interfaces), `--readsb-host` and `--readsb-port` (default 127.0.0.1 and 30005), `--uat-host` and `--uat-port` (default 127.0.0.1 and 30978) for dump978-fa, `--no-uat` to leave 978 MHz out entirely, `--no-mlat` to skip reading PiAware's log, `--state-dir`, `--faup-cmd` and `--faup978-cmd` to give the helper commands yourself instead of copying PiAware's, `--peer` for the two-site comparison, `--name` for the site name at the start of the page title (default: the computer's hostname), --airspy-stats for the airspy\_adsb stats file behind the lost-buffers chip (default /run/airspy\_adsb/stats.json; none turns the chip off; without an Airspy there is simply no chip, and the chip shows only while airspy\_adsb is running, so a receiver that switches between airspy\_adsb and stream1090 needs no change here), --aircraft-json for the readsb aircraft.json that --check reads (default /run/readsb/aircraft.json), and the two retention options, which also apply to `mlat.csv`. Run `fa-funnel --help` for the full list.
 
 **Updating from an earlier version.** Install both files again. Your data stays, and older CSV files gain any new columns automatically. Each version has a number, starting with 1.0.0: the page shows it at the end of the line under the title and in the footer, fa-funnel --version prints it, and the log names it at startup. When a new version starts, the service records "fa-funnel updated to 1.0.0" (with the new number) as an event, so the update is marked on the charts without a note. From 1.0.13, an update no longer makes the hour or day partial, as long as fa-funnel is back within a minute. With a comparison site set, its chip also says when the other site runs a different version.
+
+If you installed from a clone, run `git pull` in its folder first; otherwise download the two files again from the [latest release](https://github.com/cnuwer/fa-funnel/releases/latest). Then, in that folder:
 
 ```
 sudo install -m 755 fa-funnel.py /usr/local/bin/fa-funnel
