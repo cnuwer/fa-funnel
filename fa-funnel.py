@@ -1,0 +1,3707 @@
+#!/usr/bin/env python3
+"""fa-funnel: what your receiver decodes vs what PiAware reports to FlightAware, per UTC hour and day.
+
+1090 MHz, two inputs side by side:
+
+  readsb       readsb's Beast output (port 30005): every Mode S message by type (DF),
+               position messages, and the aircraft heard, split into ADS-B (DF17/DF18) and
+               Mode S only. Addresses of address/parity frames (DF0/4/5/16/20/21) are
+               recovered from their checksum; any address must be heard twice within a
+               minute to count, and messages not tied to a confirmed aircraft are counted
+               as unverified.
+
+  FlightAware  a private copy of PiAware's own faup1090 helper, started with the exact
+               command line PiAware uses. faup1090 builds the summary reports PiAware
+               uploads, so its output is what FlightAware receives: reports, and aircraft
+               split into ADS-B and Other. FlightAware's developers note that a second
+               faup1090 copy does not interfere with PiAware.
+
+978 MHz (UAT), when dump978-fa runs: its raw output (port 30978), aircraft messages and
+ground-station uplinks, against a private copy of PiAware's faup978. These are kept in
+separate uat_* files and shown on the page's 978 view.
+
+Totals are kept per UTC hour and per UTC day (FlightAware's own boundaries), appended to
+hourly.csv and daily.csv (uat_hourly.csv and uat_daily.csv for 978) in the state directory,
+and shown on a built-in web page (default port 8091). Nothing in readsb, dump978-fa,
+PiAware or graphs1090 is changed.
+
+The page also shows MLAT sync counts read from PiAware's log (kept in mlat.csv), live
+rates and the latest reports (/live.json), a status chip for the Airspy's lost USB buffers
+(from airspy_adsb's own stats file, while airspy_adsb runs), a 7-day hour-by-hour heatmap, changes against
+yesterday up to the same hour, and a larger static image of any chart to share.
+
+Not counted: FlightAware's MLAT results, which are computed on its servers. Aircraft that
+FlightAware later locates by MLAT are counted here as Other.
+
+Notes you add with `fa-funnel --note "text" [--at 14:00]` (UTC) go in notes.csv; the
+service records its own starts, stops, updates and outages, and PiAware's decoder
+restarts, in events.csv. Both appear on the hourly charts. With --peer
+http://otherbox:8091 the page also compares this site with another fa-funnel;
+data.json and live.json allow that cross-site read.
+
+`fa-funnel --check 60` checks the 1090 inputs without touching the running service.
+`fa-funnel --version` prints the version; the page shows it at the top and bottom, and
+the service records "fa-funnel updated to <version>" as an event when a new version starts.
+
+Standard library only; Python 3.8+. Not affiliated with or endorsed by FlightAware.
+"""
+
+import argparse
+import csv
+import datetime
+import json
+import math
+import os
+import re
+import shlex
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from collections import OrderedDict, deque
+
+VERSION = "1.0.17"                               # shown on the page, in the log and by --version
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
+FRAME_PAYLOAD = {0x31: 2, 0x32: 7, 0x33: 14}    # Beast type -> message bytes
+AP_SHORT = (0, 4, 5)                            # 56-bit address/parity formats
+AP_LONG = (16, 20, 21)                          # 112-bit address/parity formats
+FIELDS = ["start_utc", "start_epoch", "partial",
+          "rs_positions", "rs_aircraft", "rs_adsb", "rs_modes",
+          "fa_reports", "fa_reports_pos", "fa_reports_adsb", "fa_reports_other",
+          "fa_aircraft", "fa_adsb", "fa_other", "rs_ap_unverified",
+          "rs_track_min", "fa_track_min", "track_min_matched"]
+# Messages per downlink format (DF), each with how many were not tied to a confirmed aircraft.
+# Columns stay blank for hours recorded before version 1.0.3.
+DF_TRACKED = (0, 4, 5, 11, 16, 17, 18, 19, 20, 21)
+DF_FIELDS = [c for d in DF_TRACKED for c in (f"rs_df{d}", f"rs_df{d}_unv")] + ["rs_df_other", "rs_df_other_unv"]
+FIELDS = FIELDS + DF_FIELDS
+# From 1.0.15: aircraft with at least one report carrying a position (FlightAware's stats page
+# counts these as ADS-B and the rest as Other), and the decoder(s) seen feeding readsb.
+FIELDS = FIELDS + ["fa_aircraft_pos", "decoder"]
+TEXT_FIELDS = ("start_utc", "decoder")
+MLAT_BYTES = MLAT_MAGIC.to_bytes(6, "big")
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- Mode S CRC
+
+def _crc_table():
+    table = []
+    for i in range(256):
+        c = i << 16
+        for _ in range(8):
+            c = ((c << 1) ^ 0xFFF409) if c & 0x800000 else (c << 1)
+        table.append(c & 0xFFFFFF)
+    return table
+
+
+CRC_TABLE = _crc_table()
+
+
+def crc24(data):
+    c = 0
+    for b in data:
+        c = ((c << 8) & 0xFFFFFF) ^ CRC_TABLE[((c >> 16) ^ b) & 0xFF]
+    return c
+
+
+# ---------------------------------------------------------------- readsb side
+
+class BeastReader:
+    """Incremental Beast-protocol parser. Handles 0x1A escaping and resyncs on garbage."""
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data):
+        buf = self.buf
+        buf += data
+        n = len(buf)
+        frames = []
+        i = 0
+        while True:
+            start = buf.find(0x1A, i)
+            if start < 0:
+                i = n
+                break
+            if start + 1 >= n:
+                i = start
+                break
+            ftype = buf[start + 1]
+            plen = FRAME_PAYLOAD.get(ftype)
+            if plen is None:
+                i = start + 2 if ftype == 0x1A else start + 1
+                continue
+            need = 7 + plen
+            frame = bytearray()
+            j = start + 2
+            resync = False
+            while len(frame) < need and j < n:
+                b = buf[j]
+                if b == 0x1A:
+                    if j + 1 >= n:
+                        break
+                    if buf[j + 1] == 0x1A:
+                        frame.append(0x1A)
+                        j += 2
+                        continue
+                    resync = True
+                    break
+                frame.append(b)
+                j += 1
+            if resync:
+                i = j
+                continue
+            if len(frame) < need:
+                i = start
+                break
+            frames.append((ftype, bytes(frame)))
+            i = j
+        del buf[:i]
+        return frames
+
+
+UNVERIFIED = "unverified"
+
+
+class RsDecoder:
+    """Turns readsb's Beast frames into sightings: (hex, is_adsb, is_position_message).
+
+    Address/parity replies (DF0/4/5/16/20/21) carry no readable address; it is recovered
+    from the checksum, so a noise or corrupted frame still yields *some* address. Like
+    readsb and PiAware, a reply only counts if its address was seen in an explicit-address
+    message (DF11, DF17, DF18 CF0) within the last minute.
+
+    All-call replies (DF11) must pass their checksum (interrogator code allowed). Any
+    explicit address (DF11, DF17, DF18) counts once it has been heard twice within a
+    minute, the same "more than one message" rule readsb and faup1090 apply before they
+    list or report an aircraft. A real aircraft sends many messages a minute; a noise frame
+    that error correction turned into a valid-looking message gives a random address once.
+
+    Frames that fail these tests are returned as UNVERIFIED and tallied, but never counted
+    as aircraft.
+    """
+    KNOWN_FOR = 60.0
+
+    def __init__(self):
+        self.known = {}                         # hex -> last time seen with an explicit address
+        self.pending = {}                       # hex -> time of a first, unconfirmed message
+        self.confirmed = {}                     # hex -> last time, once heard twice
+        self.last_expire = 0.0
+
+    def _confirm(self, hexid, now):
+        """True once an explicit address has been heard twice within KNOWN_FOR seconds."""
+        seen = self.confirmed.get(hexid)
+        if seen is not None and now - seen <= self.KNOWN_FOR:
+            self.confirmed[hexid] = now
+            return True
+        first = self.pending.get(hexid)
+        if first is not None and now - first <= self.KNOWN_FOR:
+            del self.pending[hexid]
+            self.confirmed[hexid] = now
+            return True
+        self.pending[hexid] = now
+        return False
+
+    def decode(self, ftype, frame, now):
+        if ftype == 0x31 or int.from_bytes(frame[0:6], "big") == MLAT_MAGIC:
+            return None
+        msg = frame[7:]
+        df = msg[0] >> 3
+        if df in (17, 18) and len(msg) == 14:
+            cf = msg[0] & 7
+            if df == 18 and cf == 4:
+                return None                     # TIS-B management message, no aircraft
+            hexid = "%02X%02X%02X" % (msg[1], msg[2], msg[3])
+            if df == 18 and cf in (1, 3, 5):
+                hexid = "~" + hexid             # non-ICAO address, written as PiAware writes it
+            if not self._confirm(hexid, now):
+                return UNVERIFIED               # wait for a second message from this address
+            if not hexid.startswith("~") and (df == 17 or cf == 0):
+                self.known[hexid] = now         # heard directly from the aircraft
+            tc = msg[4] >> 3
+            is_pos = cf != 3 if df == 18 else True
+            return (hexid, True, is_pos and (5 <= tc <= 18 or 20 <= tc <= 22))
+        if df == 11 and len(msg) == 7:
+            if (crc24(msg[:4]) ^ int.from_bytes(msg[4:7], "big")) & 0xFFFF80:
+                return UNVERIFIED               # fails its checksum
+            hexid = "%02X%02X%02X" % (msg[1], msg[2], msg[3])
+            if not self._confirm(hexid, now):
+                return UNVERIFIED               # wait for a second reply
+            self.known[hexid] = now
+            return (hexid, False, False)
+        if (df in AP_SHORT and len(msg) == 7) or (df in AP_LONG and len(msg) == 14):
+            hexid = "%06X" % (crc24(msg[:-3]) ^ int.from_bytes(msg[-3:], "big"))
+            seen = self.known.get(hexid)
+            if seen is None or now - seen > self.KNOWN_FOR:
+                return UNVERIFIED
+            return (hexid, False, False)
+        return None
+
+    def expire(self, now):
+        if now - self.last_expire >= self.KNOWN_FOR:
+            self.known = {k: t for k, t in self.known.items() if now - t <= self.KNOWN_FOR}
+            self.pending = {k: t for k, t in self.pending.items() if now - t <= self.KNOWN_FOR}
+            self.confirmed = {k: t for k, t in self.confirmed.items() if now - t <= self.KNOWN_FOR}
+            self.last_expire = now
+
+
+# ---------------------------------------------------------------- FlightAware side
+
+# faup978 sometimes drops the tab after a field's source letter ("-128 0 Aspeed\t77 0 A"),
+# which would shift every later key and value; put it back.
+TSV_GLITCH = re.compile(r"( \d+ [A-Z])([a-z][a-z_]*\t)")
+
+
+def faup_fields(line):
+    """One faup1090/faup978 TSV line as a dict, or None if it names no aircraft."""
+    f = TSV_GLITCH.sub("\\1\t\\2", line).rstrip("\n").split("\t")
+    if len(f) < 4:
+        return None
+    d = dict(zip(f[0::2], f[1::2]))
+    return d if d.get("hexid") else None
+
+
+def faup_info(d):
+    """The values shown in the page's live feed. Data fields read "<value> <age> <source>"."""
+    def value(key):
+        v = d.get(key)
+        if not v:
+            return None
+        parts = v.rsplit(" ", 2)
+        return (parts[0] if len(parts) == 3 else v).strip("{} ") or None
+
+    return {"ident": value("ident"), "alt": value("alt"), "gs": value("speed") or value("gs"),
+            "squawk": value("squawk")}
+
+
+def parse_faup(line):
+    """Return (hex, is_adsb, has_position, info) for one faup1090 TSV line, or None."""
+    d = faup_fields(line)
+    if not d:
+        return None
+    hexid = d["hexid"]
+    # es_op_status is the raw ADS-B operational status message and carries no source letter
+    adsb = d.get("addrtype", "").startswith(("adsb", "adsr")) or "es_op_status" in d or any(
+        v.endswith(" A") for k, v in d.items() if k not in ("_v", "clock", "hexid"))
+    return hexid.upper(), adsb, "position" in d, faup_info(d), position_time(d), data_time(d)
+
+
+def data_time(d):
+    """Epoch second of the newest data a report carries: its clock minus the smallest age
+    among its fields ("<value> <age> <source>"). A report sent just after an hour ends
+    often carries only data from before it."""
+    try:
+        clock = int(d["clock"])
+    except (KeyError, ValueError):
+        return None
+    ages = []
+    for k, v in d.items():
+        if k in ("clock", "hexid", "_v", "addrtype"):
+            continue
+        parts = v.rsplit(" ", 2)
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isalpha():   # value, age, source letter
+            ages.append(int(parts[1]))
+    return clock - min(ages) if ages else None
+
+
+def position_time(d):
+    """Epoch second the reported position was decoded: the report's clock minus the
+    position's age ("position {lat lon nic rc} <age> <source>")."""
+    try:
+        return int(d["clock"]) - int(d["position"].rsplit(" ", 2)[1])
+    except (KeyError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def faup978_parser():
+    """Parser for faup978 lines: (hex, own_ads_b, has_position, info).
+
+    faup978 gives an aircraft's addrtype only in its first report, so it is remembered.
+    "Own" is an aircraft (or vehicle) sending its own UAT ADS-B; TIS-B and ADS-R targets
+    are rebroadcasts sent by ground stations.
+    """
+    kinds = {}
+
+    def parse(line):
+        d = faup_fields(line)
+        if not d:
+            return None
+        hexid = d["hexid"].upper()
+        addrtype = d.get("addrtype")
+        if addrtype:
+            if len(kinds) > 20000:
+                kinds.clear()
+            kinds[hexid] = not addrtype.startswith(("tisb", "adsr"))
+        return hexid, kinds.get(hexid, True), "position" in d, faup_info(d), position_time(d), data_time(d)
+
+    return parse
+
+
+# ---------------------------------------------------------------- 978 MHz (UAT) side
+
+UAT_REBROADCAST = (2, 3, 6)                    # address qualifiers: TIS-B ICAO, TIS-B track file, ADS-R
+
+
+def _uat_latlon(b, i):
+    """23-bit latitude and 24-bit longitude starting at byte i, as used by UAT."""
+    raw_lat = (b[i] << 15) | (b[i + 1] << 7) | (b[i + 2] >> 1)
+    raw_lon = ((b[i + 2] & 1) << 23) | (b[i + 3] << 15) | (b[i + 4] << 7) | (b[i + 5] >> 1)
+    lat, lon = raw_lat * 360.0 / 16777216, raw_lon * 360.0 / 16777216
+    if lat > 90:
+        lat -= 180
+    if lon > 180:
+        lon -= 360
+    return raw_lat, raw_lon, lat, lon
+
+
+def parse_uat_raw(line):
+    """One line of dump978-fa's raw output (port 30978).
+
+    "-<hex>;rs=..;rssi=..;t=..;" is a message from an aircraft (or a TIS-B/ADS-R rebroadcast)
+    -> ("down", hex, own, has_position, errors_corrected, rssi)
+    "+<hex>;..." is a ground station uplink (FIS-B)
+    -> ("up", station, lat, lon, errors_corrected, rssi)
+    """
+    line = line.strip()
+    if len(line) < 3 or line[0] not in "+-":
+        return None
+    hexpart, _, rest = line[1:].partition(";")
+    try:
+        b = bytes.fromhex(hexpart)
+    except ValueError:
+        return None
+    errors, rssi = 0, None
+    for kv in rest.split(";"):
+        k, _, v = kv.partition("=")
+        try:
+            if k == "rs":
+                errors = int(v)
+            elif k == "rssi":
+                rssi = float(v)
+        except ValueError:
+            pass
+    if line[0] == "-":
+        if len(b) not in (18, 34):
+            return None
+        qualifier = b[0] & 7
+        addr = "%02X%02X%02X" % (b[1], b[2], b[3])
+        hexid = addr if qualifier == 0 else "~" + addr
+        has_pos = False
+        if (b[0] >> 3) <= 10:                   # payload types with a state vector
+            raw_lat, raw_lon, _, _ = _uat_latlon(b, 4)
+            has_pos = raw_lat != 0 or raw_lon != 0
+        return ("down", hexid, qualifier not in UAT_REBROADCAST, has_pos, errors, rssi)
+    if len(b) < 8:
+        return None
+    raw_lat, raw_lon, lat, lon = _uat_latlon(b, 0)
+    if raw_lat == 0 and raw_lon == 0:
+        return ("up", "unknown", None, None, errors, rssi)
+    return ("up", f"{lat:.3f},{lon:.3f}", lat, lon, errors, rssi)
+
+
+def distance_km(a, b):
+    (lat1, lon1), (lat2, lon2) = a, b
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * 6371.0 * math.asin(math.sqrt(h))
+
+
+# ---------------------------------------------------------------- notes and events
+
+NOTE_FIELDS = ["time_epoch", "time_utc", "kind", "text"]
+
+
+def append_note(state_dir, filename, text, kind, when=None):
+    """Append one note to notes.csv (yours) or events.csv (the service's)."""
+    when = time.time() if when is None else when
+    path = os.path.join(state_dir, filename)
+    new = not os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=NOTE_FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow({"time_epoch": int(when),
+                    "time_utc": datetime.datetime.fromtimestamp(when, datetime.timezone.utc)
+                                                 .strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "kind": kind, "text": " ".join(str(text).split())[:200]})
+    try:
+        os.chmod(path, 0o644)
+    except OSError:
+        pass
+
+
+def read_notes(state_dir, since):
+    out = []
+    for filename in ("notes.csv", "events.csv"):
+        try:
+            with open(os.path.join(state_dir, filename), newline="") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        t = int(r["time_epoch"])
+                    except (KeyError, ValueError, TypeError):
+                        continue
+                    if t >= since:
+                        n = {"t": t, "kind": r.get("kind") or "note", "text": r.get("text") or ""}
+                        n["band"] = note_band(n)
+                        out.append(n)
+        except OSError:
+            pass
+    out.sort(key=lambda n: n["t"])
+    return out
+
+
+def note_band(n):
+    """Which view an entry belongs to: "1090", "978", or "all" (your notes, fa-funnel itself)."""
+    if n["kind"] == "note":
+        return "all"
+    t = n["text"]
+    if "978" in t:
+        return "978"
+    if "1090" in t or "readsb" in t:
+        return "1090"
+    return "all"
+
+
+def _span_text(secs):
+    m = max(1, round(secs / 60))
+    return f"{m} min" if m < 120 else f"{m // 60} h {m % 60} min"
+
+
+def condense_events(notes, together=120):
+    """One row per happening. fa-funnel's stop and start become "restarted"; the inputs
+    that drop together when PiAware restarts a decoder become one row, kept off the
+    charts ("routine") unless something stayed down for over a minute."""
+    items = sorted(notes, key=lambda n: n["t"])
+    merged, used = [], set()
+    for i, n in enumerate(items):
+        if i in used:
+            continue
+        if n["kind"] == "event" and n["text"] == "fa-funnel stopped":
+            j = next((j for j in range(i + 1, len(items))
+                      if items[j]["kind"] == "event" and items[j]["text"].startswith("fa-funnel ")), None)
+            nxt = items[j]["text"] if j is not None else ""
+            if j is not None and (nxt.endswith(" started") or " updated to " in nxt):
+                used.add(j)
+                gap = items[j]["t"] - n["t"]
+                upd = nxt.split(" updated to ", 1)[1] if " updated to " in nxt else None
+                kind = n["kind"]
+                if gap <= 300:
+                    text = "fa-funnel updated to " + upd if upd else "fa-funnel restarted"
+                    if not upd and gap <= Collector.BLIP:
+                        kind = "routine"            # a quick restart loses next to nothing
+                else:
+                    text = "fa-funnel stopped for " + _span_text(gap) + ("; updated to " + upd if upd else "")
+                n = dict(n, text=text, kind=kind)
+        merged.append(n)
+
+    def fold(c):
+        if len(c) == 1:
+            return c[0]
+        texts = list(dict.fromkeys(x["text"] for x in c))
+        long_outage = any("over a minute" in x for x in texts)
+        restart = next((x for x in texts if x.startswith("PiAware restarted")), None)
+        if restart:
+            secs = [int(m.group(1)) for m in (re.search(r"dropped for (\d+) s", x) for x in texts) if m]
+            others = [x for x in texts if "over a minute" in x]
+            text = restart + (f"; back after {max(secs)} s" if secs and not others else "")
+            text += "".join("; " + x for x in others)
+            kind = "event" if long_outage else "routine"
+        else:
+            text = "; ".join(texts)
+            kind = "event" if any(x["kind"] == "event" for x in c) else "routine"
+        return {"t": c[0]["t"], "kind": kind, "text": text, "band": c[0]["band"]}
+
+    rows, open_ = [], {}
+    for n in merged:
+        if n["kind"] == "note" or n["text"].startswith("fa-funnel "):
+            rows.append(n)
+            continue
+        c = open_.get(n["band"])
+        if c and n["t"] - c[0]["t"] <= together:
+            c.append(n)
+        else:
+            if c:
+                rows.append(fold(c))
+            open_[n["band"]] = [n]
+    rows.extend(fold(c) for c in open_.values())
+    rows.sort(key=lambda n: n["t"])
+    return rows
+
+
+def parse_when(text):
+    """'2026-12-04T14:00Z', '2026-12-04 14:00' or '14:00' (today, UTC) -> epoch seconds."""
+    s = text.strip().upper().rstrip("Z").replace(" ", "T")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%H:%M"):
+        try:
+            dt = datetime.datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+        if fmt == "%H:%M":
+            dt = now.replace(hour=dt.hour, minute=dt.minute, second=0, microsecond=0)
+        return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+    raise ValueError(f"cannot read time {text!r}; use 2026-12-04T14:00Z or 14:00 (UTC)")
+
+
+def find_faup_cmd():
+    """Command line of PiAware's own faup1090 (not one of ours)."""
+    return find_helper("faup1090", need_stdout=True)
+
+
+def find_faup978_cmd():
+    """Command line of PiAware's own faup978 (not one of ours)."""
+    return find_helper("faup978")
+
+
+def find_helper(name, need_stdout=False):
+    me = os.getpid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [a.decode() for a in f.read().split(b"\0") if a]
+            if not argv or not argv[0].endswith(name) or (need_stdout and "--stdout" not in argv):
+                continue
+            with open(f"/proc/{pid}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            if ppid == me:
+                continue
+            return argv
+        except (OSError, ValueError, IndexError, UnicodeDecodeError):
+            continue
+    return None
+
+
+# ---------------------------------------------------------------- accounting
+
+class TrackMinutes:
+    """Aircraft-minutes with a position, on each side: hex -> set of epoch minutes.
+
+    A readsb minute counts when readsb decoded a position for that aircraft in that minute;
+    a FlightAware minute counts when a report carried a position decoded in that minute.
+    Matched minutes are in both, so matched / readsb is the share of track that reached
+    FlightAware.
+    """
+    def _tm_init(self):
+        self.rs_tm = {}
+        self.fa_tm = {}
+
+    def add_rs_minute(self, hexid, minute):
+        self.rs_tm.setdefault(hexid, set()).add(minute)
+
+    def add_fa_minute(self, hexid, minute):
+        self.fa_tm.setdefault(hexid, set()).add(minute)
+
+    def track_row(self):
+        return {
+            "rs_track_min": sum(len(v) for v in self.rs_tm.values()),
+            "fa_track_min": sum(len(v) for v in self.fa_tm.values()),
+            "track_min_matched": sum(len(v & self.rs_tm.get(h, set())) for h, v in self.fa_tm.items()),
+        }
+
+    def track_json(self):
+        base = self.start // 60                 # store minutes relative to the bucket start
+        return {"rs_tm": {h: sorted(m - base for m in v) for h, v in self.rs_tm.items()},
+                "fa_tm": {h: sorted(m - base for m in v) for h, v in self.fa_tm.items()}}
+
+    def track_from_json(self, d):
+        base = self.start // 60
+        self.rs_tm = {str(h): {base + int(m) for m in v} for h, v in (d.get("rs_tm") or {}).items()}
+        self.fa_tm = {str(h): {base + int(m) for m in v} for h, v in (d.get("fa_tm") or {}).items()}
+
+
+class Bucket(TrackMinutes):
+    FIELDS = FIELDS
+
+    def __init__(self, start, partial):
+        self.start = start
+        self.partial = partial
+        self.rs_pos = 0
+        self.rs = {}            # hex -> heard via ADS-B
+        self.fa = {}            # hex -> [reports, ADS-B]
+        self.fa_pos = 0
+        self.rs_unv = 0         # address/parity replies from no known aircraft
+        self.dfn = {}           # DF -> messages
+        self.dfu = {}           # DF -> of which unverified
+        self.df_partial = False # counting by type began partway through (update to 1.0.3)
+        self.fa_posac = set()   # aircraft with at least one report carrying a position
+        self.posac_partial = False  # that began partway through (update to 1.0.15)
+        self.decoders = set()   # decoder(s) seen feeding readsb (airspy_adsb, stream1090)
+        self._tm_init()
+
+    def add_df(self, dfn, dfu):
+        for d, n in dfn.items():
+            self.dfn[d] = self.dfn.get(d, 0) + n
+        for d, n in dfu.items():
+            self.dfu[d] = self.dfu.get(d, 0) + n
+
+    def df_row(self):
+        out = {}
+        for d in DF_TRACKED:
+            out[f"rs_df{d}"] = self.dfn.get(d, 0)
+            out[f"rs_df{d}_unv"] = self.dfu.get(d, 0)
+        out["rs_df_other"] = sum(n for d, n in self.dfn.items() if d not in DF_TRACKED)
+        out["rs_df_other_unv"] = sum(n for d, n in self.dfu.items() if d not in DF_TRACKED)
+        return out
+
+    def add_rs(self, hexid, adsb, is_pos, minute=None):
+        if is_pos:
+            self.rs_pos += 1
+            if minute is not None:
+                self.add_rs_minute(hexid, minute)
+        if adsb:
+            self.rs[hexid] = True
+        else:
+            self.rs.setdefault(hexid, False)
+
+    def add_fa(self, hexid, adsb, has_pos):
+        e = self.fa.get(hexid)
+        if e is None:
+            self.fa[hexid] = [1, adsb]
+        else:
+            e[0] += 1
+            if adsb:
+                e[1] = True
+        if has_pos:
+            self.fa_pos += 1
+            self.fa_posac.add(hexid)
+
+    def row(self):
+        rs_adsb = sum(1 for v in self.rs.values() if v)
+        fa_adsb = sum(1 for v in self.fa.values() if v[1])
+        reports = sum(v[0] for v in self.fa.values())
+        reports_adsb = sum(v[0] for v in self.fa.values() if v[1])
+        return {
+            "start_utc": datetime.datetime.fromtimestamp(self.start, datetime.timezone.utc)
+                                          .strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "start_epoch": self.start,
+            "partial": 1 if self.partial else 0,
+            "rs_positions": self.rs_pos,
+            "rs_aircraft": len(self.rs),
+            "rs_adsb": rs_adsb,
+            "rs_modes": len(self.rs) - rs_adsb,
+            "fa_reports": reports,
+            "fa_reports_pos": self.fa_pos,
+            "fa_reports_adsb": reports_adsb,
+            "fa_reports_other": reports - reports_adsb,
+            "fa_aircraft": len(self.fa),
+            "fa_adsb": fa_adsb,
+            "fa_other": len(self.fa) - fa_adsb,
+            "rs_ap_unverified": self.rs_unv,
+            **self.track_row(),
+            **self.df_row(),
+            "fa_aircraft_pos": None if self.posac_partial else len(self.fa_posac),
+            "decoder": ", ".join(sorted(self.decoders)),
+        }
+
+    def to_json(self):
+        # copies: the file is written after the lock is released, while workers keep adding
+        return dict({"start": self.start, "partial": self.partial, "rs_pos": self.rs_pos,
+                     "rs": dict(self.rs), "fa": {k: list(v) for k, v in self.fa.items()},
+                     "fa_pos": self.fa_pos, "rs_unv": self.rs_unv,
+                     "dfn": {str(k): v for k, v in self.dfn.items()},
+                     "dfu": {str(k): v for k, v in self.dfu.items()}, "df_partial": self.df_partial,
+                     "fa_posac": sorted(self.fa_posac), "posac_partial": self.posac_partial,
+                     "decoders": sorted(self.decoders)},
+                    **self.track_json())
+
+    @classmethod
+    def from_json(cls, d):
+        try:
+            b = cls(int(d["start"]), bool(d["partial"]))
+            b.rs_pos = int(d["rs_pos"])
+            b.rs = {str(k): bool(v) for k, v in d["rs"].items()}
+            b.fa = {str(k): [int(v[0]), bool(v[1])] for k, v in d["fa"].items()}
+            b.fa_pos = int(d["fa_pos"])
+            b.rs_unv = int(d.get("rs_unv", 0))
+            b.dfn = {int(k): int(v) for k, v in d.get("dfn", {}).items()}
+            b.dfu = {int(k): int(v) for k, v in d.get("dfu", {}).items()}
+            b.df_partial = bool(d.get("df_partial", "dfn" not in d))
+            b.fa_posac = {str(h) for h in d.get("fa_posac", [])}
+            b.posac_partial = bool(d.get("posac_partial", "fa_posac" not in d))
+            b.decoders = {str(x) for x in d.get("decoders", [])}
+            b.track_from_json(d)
+            return b
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+            return None
+
+    def empty(self):
+        return not (self.rs or self.fa or self.rs_unv or self.dfn)
+
+
+FIELDS_978 = ["start_utc", "start_epoch", "partial",
+              "rs_messages", "rs_positions", "rs_aircraft", "rs_own", "rs_rebroadcast",
+              "rs_fec", "rs_rssi_avg", "up_messages", "up_fec", "up_stations",
+              "fa_reports", "fa_reports_pos", "fa_aircraft", "fa_own", "fa_rebroadcast",
+              "rs_track_min", "fa_track_min", "track_min_matched"]
+
+
+class Bucket978(TrackMinutes):
+    """978 MHz totals for one period: dump978-fa's messages and uplinks, and faup978's reports."""
+    FIELDS = FIELDS_978
+
+    def __init__(self, start, partial):
+        self.start = start
+        self.partial = partial
+        self.msgs = self.pos = self.fec = 0
+        self.rssi_sum = 0.0
+        self.rssi_n = 0
+        self.ups = self.up_fec = 0
+        self.stations = set()
+        self.rs = {}            # hex -> sends its own ADS-B (not only rebroadcast)
+        self.fa = {}            # hex -> [reports, own]
+        self.fa_pos = 0
+        self._tm_init()
+
+    def add_down(self, hexid, own, has_pos, errors, rssi, minute=None):
+        # PiAware forwards no TIS-B or ADS-R rebroadcasts, so only own-UAT track can reach FlightAware
+        if own and has_pos and minute is not None:
+            self.add_rs_minute(hexid, minute)
+        self.msgs += 1
+        self.pos += has_pos
+        self.fec += errors > 0
+        if rssi is not None:
+            self.rssi_sum += rssi
+            self.rssi_n += 1
+        self.rs[hexid] = self.rs.get(hexid, False) or own
+
+    def add_up(self, station, errors):
+        self.ups += 1
+        self.up_fec += errors > 0
+        if station != "unknown":
+            self.stations.add(station)
+
+    add_fa = Bucket.add_fa
+
+    def empty(self):
+        return not (self.msgs or self.ups or self.fa)
+
+    def row(self):
+        own = sum(1 for v in self.rs.values() if v)
+        fa_own = sum(1 for v in self.fa.values() if v[1])
+        return {
+            "start_utc": datetime.datetime.fromtimestamp(self.start, datetime.timezone.utc)
+                                          .strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "start_epoch": self.start,
+            "partial": 1 if self.partial else 0,
+            "rs_messages": self.msgs,
+            "rs_positions": self.pos,
+            "rs_aircraft": len(self.rs),
+            "rs_own": own,
+            "rs_rebroadcast": len(self.rs) - own,
+            "rs_fec": self.fec,
+            "rs_rssi_avg": round(self.rssi_sum / self.rssi_n, 1) if self.rssi_n else None,
+            "up_messages": self.ups,
+            "up_fec": self.up_fec,
+            "up_stations": len(self.stations),
+            "fa_reports": sum(v[0] for v in self.fa.values()),
+            "fa_reports_pos": self.fa_pos,
+            "fa_aircraft": len(self.fa),
+            "fa_own": fa_own,
+            "fa_rebroadcast": len(self.fa) - fa_own,
+            **self.track_row(),
+        }
+
+    def to_json(self):
+        return dict({"start": self.start, "partial": self.partial, "msgs": self.msgs, "pos": self.pos,
+                     "fec": self.fec, "rssi_sum": self.rssi_sum, "rssi_n": self.rssi_n, "ups": self.ups,
+                     "up_fec": self.up_fec, "stations": sorted(self.stations), "rs": dict(self.rs),
+                     "fa": {k: list(v) for k, v in self.fa.items()}, "fa_pos": self.fa_pos},
+                    **self.track_json())
+
+    @classmethod
+    def from_json(cls, d):
+        try:
+            b = cls(int(d["start"]), bool(d["partial"]))
+            for k in ("msgs", "pos", "fec", "rssi_n", "ups", "up_fec", "fa_pos"):
+                setattr(b, k, int(d[k]))
+            b.rssi_sum = float(d["rssi_sum"])
+            b.stations = {str(x) for x in d["stations"]}
+            b.rs = {str(k): bool(v) for k, v in d["rs"].items()}
+            b.fa = {str(k): [int(v[0]), bool(v[1])] for k, v in d["fa"].items()}
+            b.track_from_json(d)
+            return b
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+            return None
+
+
+class Band:
+    """What differs between the 1090 MHz and 978 MHz collectors."""
+    def __init__(self, key, prefix, bucket, sources, lost_text, live_keys, per_minute, skip_empty, blip_text):
+        self.key = key
+        self.prefix = prefix                    # file name prefix in the state directory
+        self.bucket = bucket
+        self.sources = sources                  # the two inputs; both up = a complete period
+        self.lost_text = lost_text              # event recorded when an input drops
+        self.live_keys = live_keys              # per-second counters for the live strip
+        self.per_minute = per_minute            # counters the page shows per minute
+        self.skip_empty = skip_empty            # don't write rows for periods with no data at all
+        self.blip_text = blip_text              # routine event when an input is back within a minute
+
+
+BAND_1090 = Band("1090", "", Bucket, ("readsb", "faup"),
+                 {"readsb": "readsb connection lost for over a minute", "faup": "faup1090 copy down for over a minute"},
+                 ("msgs", "pos", "unv", "reports"), ("reports",), False,
+                 {"readsb": "readsb connection dropped for {s} s", "faup": "faup1090 copy restarted ({s} s)"})
+BAND_978 = Band("978", "uat_", Bucket978, ("dump978", "faup"),
+                {"dump978": "dump978-fa connection lost for over a minute", "faup": "faup978 copy down for over a minute"},
+                ("msgs", "pos", "up", "reports", "fec", "rssi", "rssin"),
+                ("msgs", "pos", "reports", "fec", "rssi", "rssin"), True,
+                {"dump978": "dump978-fa connection dropped for {s} s", "faup": "faup978 copy restarted ({s} s)"})
+
+
+class Collector:
+    LIVE_SECONDS = 660                          # per-second counters kept for the live strip
+
+    def __init__(self, state_dir, period, day_len, keep_hourly=0, keep_daily=0, peer=None, site=None,
+                 band=BAND_1090):
+        self.band = band
+        self.fields = band.bucket.FIELDS
+        self.lock = threading.Lock()
+        self.site = site or socket.gethostname()
+        self.state_dir = state_dir
+        self.period = period
+        self.day_len = day_len
+        self.keep = {"hourly": keep_hourly, "daily": keep_daily}   # days; 0 = keep everything
+        self.peer = peer.rstrip("/") if peer else None
+        self.up = {s: False for s in band.sources}
+        self.down_since = {}                    # input -> when it dropped, while it is down
+        self.out = set(band.sources)            # inputs down for longer than BLIP (or not yet connected)
+        self.faup_cmd = None
+        self.faup_proc = None
+        self.live = deque(maxlen=self.LIVE_SECONDS)    # [second] + one counter per band.live_keys
+        self.live_index = {k: i + 1 for i, k in enumerate(band.live_keys)}
+        self.stations = {}                      # 978: ground station -> position and recent uplinks
+        self.started = time.time()
+        self.feed = OrderedDict()               # hex -> latest report details, newest last
+        self.progress = {}                      # day start -> {hour boundary: day totals so far}
+        self.last_event = {}
+        self.stopping = False                   # a clean stop is not an outage worth marking
+        self.closing = []                       # closed periods still taking late FlightAware positions
+        os.makedirs(state_dir, exist_ok=True)
+        now = time.time()
+        self.hour = band.bucket(self._floor(now, period), True)      # started mid-period
+        self.day = band.bucket(self._floor(now, day_len), True)
+        for kind in ("hourly", "daily"):
+            self._migrate(kind)
+        self._load_state(now)
+        self._prune_all(now)
+
+    def _migrate(self, kind):
+        """Bring a CSV written by an older version up to the current columns."""
+        path = self._csv(kind)
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, newline="") as f:
+                reader = csv.DictReader(f)
+                if reader.fieldnames == self.fields or reader.fieldnames is None:
+                    return
+                rows = list(reader)
+            with open(path + ".tmp", "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=self.fields, extrasaction="ignore", restval="")
+                w.writeheader()
+                w.writerows(rows)
+            os.replace(path + ".tmp", path)
+            log(f"updated {os.path.basename(path)} to the current column layout")
+        except OSError as e:
+            log(f"could not check {path}: {e}")
+
+    @staticmethod
+    def _floor(t, length):
+        return int(t // length) * length
+
+    def _path(self, name):
+        return os.path.join(self.state_dir, name)
+
+    def _csv(self, kind):
+        return self._path(f"{self.band.prefix}{kind}.csv")
+
+    def _write_row(self, kind, bucket):
+        if self.band.skip_empty and bucket.empty():
+            return
+        path = self._csv(kind)
+        new = not os.path.exists(path)
+        try:
+            with open(path, "a", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=self.fields)
+                if new:
+                    w.writeheader()
+                w.writerow(bucket.row())
+        except OSError as e:
+            log(f"could not write {path}: {e}")
+
+    def _roll(self, now):                       # caller holds the lock
+        hs = self._floor(now, self.period)
+        if hs != self.hour.start:
+            self._close("hourly", self.hour, self.period, now)
+            self.hour = self.band.bucket(hs, bool(self.out))
+            # the day's totals as they stood at this boundary, for "vs yesterday"
+            self.progress.setdefault(str(self.day.start), {})[str(hs)] = self.day.row()
+            oldest = self._floor(now, self.day_len) - self.day_len
+            self.progress = {k: v for k, v in self.progress.items() if int(k) >= oldest}
+        ds = self._floor(now, self.day_len)
+        if ds != self.day.start:
+            self._close("daily", self.day, self.day_len, now)
+            self.day = self.band.bucket(ds, bool(self.out))
+            self._prune_all(now)                # once a day
+
+    GRACE = 180                                 # seconds a closed period waits for late reports
+
+    def _close(self, kind, bucket, length, now):  # caller holds the lock
+        """A report can arrive a little after the position it carries was decoded, so a
+        closed hour or day keeps taking FlightAware positions for a few minutes before
+        its row is written."""
+        self.closing.append({"kind": kind, "bucket": bucket, "length": length, "write_at": now + self.GRACE})
+
+    def _flush_closing(self, now, force=False):  # caller holds the lock
+        keep = []
+        for c in self.closing:
+            if force or now >= c["write_at"]:
+                self._write_row(c["kind"], c["bucket"])
+            else:
+                keep.append(c)
+        self.closing = keep
+
+    def finish(self):
+        with self.lock:
+            self._flush_closing(time.time(), force=True)
+
+    def _covering(self, t):                     # caller holds the lock
+        spans = [(self.hour, self.period), (self.day, self.day_len)] + \
+                [(c["bucket"], c["length"]) for c in self.closing]
+        return [b for b, length in spans if b.start <= t < b.start + length]
+
+    def _prune_all(self, now):
+        for kind, days in self.keep.items():
+            if days > 0:
+                self._prune(kind, now - days * 86400)
+
+    def _prune(self, kind, cutoff):
+        """Rewrite <kind>.csv without rows that started before cutoff."""
+        path = self._csv(kind)
+        try:
+            with open(path, newline="") as f:
+                rows = list(csv.DictReader(f))
+        except OSError:
+            return
+
+        def keep(r):
+            try:
+                return int(r["start_epoch"]) >= cutoff
+            except (KeyError, ValueError, TypeError):
+                return True                     # never drop a row we cannot date
+
+        kept = [r for r in rows if keep(r)]
+        if len(kept) == len(rows):
+            return
+        try:
+            with open(path + ".tmp", "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=self.fields, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(kept)
+            os.replace(path + ".tmp", path)
+            log(f"removed {len(rows) - len(kept)} rows older than "
+                f"{self.keep[kind]} days from {os.path.basename(path)}")
+        except OSError as e:
+            log(f"could not prune {path}: {e}")
+
+    def event(self, text, quiet_for=600, when=None, kind="event", key=None):
+        """Record an automatic event, at most once per quiet_for seconds for the same key."""
+        now = time.time()
+        key = key or text
+        if now - self.last_event.get(key, 0) < quiet_for:
+            return
+        self.last_event[key] = now
+        try:
+            append_note(self.state_dir, "events.csv", text, kind, now if when is None else when)
+        except OSError as e:
+            log(f"could not record event: {e}")
+
+    BLIP = 60                                   # an input back within this many seconds is a blip
+
+    def note_decoder(self, name):
+        """Record a decoder seen feeding readsb in the current hour and day."""
+        with self.lock:
+            self._roll(time.time())
+            for bk in (self.hour, self.day):
+                if hasattr(bk, "decoders"):
+                    bk.decoders.add(name)
+
+    def _spans(self, a, b):                     # caller holds the lock
+        spans = [(self.hour, self.period), (self.day, self.day_len)] + \
+                [(c["bucket"], c["length"]) for c in self.closing]
+        return [(bk, length) for bk, length in spans if bk.start < b and a < bk.start + length]
+
+    def _spanning(self, a, b):                  # caller holds the lock
+        return [bk for bk, _ in self._spans(a, b)]
+
+    def _short_gap(self, a, b):                 # caller holds the lock
+        """An input that dropped from a to b and came back within BLIP seconds. Short drops
+        add up within each hour: over BLIP seconds in an hour makes that hour partial, and
+        so the day that holds it. A day is not held to BLIP seconds in all, or PiAware's
+        routine dump978-fa restarts (about one an hour) would make every 978 day partial."""
+        spans = self._spans(a, b)
+        for bk, length in spans:
+            bk.down_secs = getattr(bk, "down_secs", 0.0) + (b - a)
+        for bk, length in spans:
+            if length <= self.period and bk.down_secs > self.BLIP:
+                bk.partial = True
+                for day, dl in self._spans(bk.start, bk.start + length):
+                    if dl > self.period:
+                        day.partial = True
+
+    def set_up(self, source, state):
+        """An input connected or dropped. A drop only makes periods partial once it has
+        lasted BLIP seconds (see tick); PiAware restarting dump978-fa, for example, takes
+        about ten seconds and loses next to nothing."""
+        now = time.time()
+        blip = None
+        with self.lock:
+            self._roll(now)
+            was_up = self.up[source]
+            self.up[source] = state
+            if not state:
+                if was_up and source not in self.down_since:
+                    self.down_since[source] = now
+            else:
+                since = self.down_since.pop(source, None)
+                if since is not None and source not in self.out:
+                    blip = (since, now - since)
+                    self._short_gap(since, now)     # many short drops in one hour still add up
+                self.out.discard(source)
+        if blip and not self.stopping:
+            since, secs = blip
+            self.event(self.band.blip_text[source].format(s=max(1, round(secs))), quiet_for=300,
+                       when=since, kind="routine", key="blip " + source)
+
+    def _confirm_outages(self, now):            # caller holds the lock
+        lost = []
+        for source, since in self.down_since.items():
+            if source not in self.out and now - since >= self.BLIP:
+                self.out.add(source)
+                for bk in self._spanning(since, now):
+                    bk.partial = True
+                lost.append((source, since))
+        return lost
+
+    def _live_add(self, now, **counts):        # caller holds the lock
+        sec = int(now)
+        if not self.live or self.live[-1][0] != sec:
+            self.live.append([sec] + [0] * len(self.live_index))
+        e = self.live[-1]
+        for k, v in counts.items():
+            e[self.live_index[k]] += v
+
+    def add_rs(self, now, items, unverified=0, frames=0, dfn=None, dfu=None):
+        with self.lock:
+            self._roll(now)
+            if dfn:
+                self.hour.add_df(dfn, dfu or {})
+                self.day.add_df(dfn, dfu or {})
+            pos = 0
+            minute = int(now // 60)
+            for hexid, adsb, is_pos in items:
+                self.hour.add_rs(hexid, adsb, is_pos, minute)
+                self.day.add_rs(hexid, adsb, is_pos, minute)
+                pos += is_pos
+            self.hour.rs_unv += unverified
+            self.day.rs_unv += unverified
+            self._live_add(now, msgs=frames, pos=pos, unv=unverified)
+
+    def add_uat(self, now, downs, ups):
+        """978: aircraft messages and ground-station uplinks from dump978-fa."""
+        with self.lock:
+            self._roll(now)
+            c = {"msgs": 0, "pos": 0, "up": 0, "fec": 0, "rssi": 0.0, "rssin": 0}
+            minute = int(now // 60)
+            for hexid, own, has_pos, errors, rssi in downs:
+                self.hour.add_down(hexid, own, has_pos, errors, rssi, minute)
+                self.day.add_down(hexid, own, has_pos, errors, rssi, minute)
+                c["msgs"] += 1
+                c["pos"] += has_pos
+                c["fec"] += errors > 0
+                if rssi is not None:
+                    c["rssi"] += rssi
+                    c["rssin"] += 1
+            for station, lat, lon, errors, rssi in ups:
+                self.hour.add_up(station, errors)
+                self.day.add_up(station, errors)
+                c["up"] += 1
+                st = self.stations.get(station)
+                if st is None:
+                    st = self.stations[station] = {"lat": lat, "lon": lon, "seen": deque()}
+                st["seen"].append((now, errors, rssi))
+                while now - st["seen"][0][0] > 600:
+                    st["seen"].popleft()
+            self._live_add(now, **c)
+
+    def stations_snapshot(self, origin):
+        """978 ground stations heard in the last 10 minutes, numbered by distance (Station 1
+        is the nearest). Their positions are left out and distances are rounded to the
+        nearest 10 nm, so a screenshot can't place the receiver. Not shared with other sites."""
+        now = time.time()
+        with self.lock:
+            items = [(k, v["lat"], v["lon"], list(v["seen"])) for k, v in self.stations.items()]
+        out = []
+        for station, lat, lon, seen in items:
+            seen = [x for x in seen if now - x[0] <= 600]
+            if not seen:
+                continue
+            rssi = [x[2] for x in seen if x[2] is not None]
+            km = None if (origin is None or lat is None) else distance_km(origin, (lat, lon))
+            out.append({
+                "_km": km,
+                "nm": None if km is None else int(round(km / 18.52)) * 10,
+                "per_min": sum(1 for x in seen if now - x[0] <= 60),
+                "per_min_10": round(len(seen) / max(1.0, min(600.0, now - self.started) / 60), 1),
+                "rssi": round(sum(rssi) / len(rssi), 1) if rssi else None,
+                "fec_pct": round(100 * sum(1 for x in seen if x[1] > 0) / len(seen), 1),
+                "last": round(now - seen[-1][0], 1),
+                "_key": station,
+            })
+        out.sort(key=lambda x: (x["_km"] is None, x["_km"] or 0, x["_key"]))
+        for i, x in enumerate(out, 1):
+            x["name"] = f"Station {i}" if x["_km"] is not None else f"Station {i} (position not sent)"
+            del x["_km"], x["_key"]
+        return {"generated": int(now), "stations": out}
+
+    def add_fa(self, now, hexid, adsb, has_pos, info=None, pos_t=None, data_t=None):
+        with self.lock:
+            self._roll(now)
+
+            def where(t):
+                """The hour and day buckets covering t, or the current ones if t is unknown,
+                implausible, or older than the grace period."""
+                if t is None or not now - 600 < t <= now + 5:
+                    return [self.hour, self.day], now
+                targets = self._covering(t)
+                return (targets, t) if len(targets) == 2 else ([self.hour, self.day], now)
+
+            # The report and its aircraft count where its newest data came from: one sent at
+            # 00:00:02 carrying only data from 23:59:58 belongs to the day that just ended,
+            # just as readsb heard that aircraft then.
+            for b in where(data_t if data_t is not None else pos_t if has_pos else None)[0]:
+                b.add_fa(hexid, adsb, has_pos)
+            if has_pos:                         # track minutes: the minute the position was decoded
+                targets, t = where(pos_t)
+                for b in targets:
+                    b.add_fa_minute(hexid, int(t // 60))
+            self._live_add(now, reports=1)
+            e = self.feed.pop(hexid, None) or {"hex": hexid, "ident": None, "alt": None,
+                                                "gs": None, "squawk": None, "adsb": False}
+            e["t"] = round(now, 1)
+            e["adsb"] = e["adsb"] or adsb
+            for k, v in (info or {}).items():
+                if v:
+                    e[k] = v
+            self.feed[hexid] = e
+            while len(self.feed) > 300:
+                self.feed.popitem(last=False)
+
+    def live_snapshot(self):
+        now = time.time()
+        with self.lock:
+            up = dict(self.up)
+            rows = list(self.live)
+            feed = list(self.feed.values())[-12:]
+        cur = int(now)
+        per_sec = {r[0]: r for r in rows}
+
+        keys = self.band.live_keys
+        scale = {k: 60 if k in self.band.per_minute else 1 for k in keys}
+
+        def window(lo, hi):                     # totals over whole seconds lo..hi-1
+            t = [0] * len(keys)
+            for s in range(lo, hi):
+                r = per_sec.get(s)
+                if r:
+                    for i in range(len(keys)):
+                        t[i] += r[i + 1]
+            return t
+
+        first = int(self.started) + 1            # first whole second with data
+        span = max(1, min(60, cur - first))
+        last = window(cur - span, cur)
+        history = []
+        for k in range(60, 0, -1):              # 10-second bins over the last 10 minutes
+            lo = cur - 10 * k
+            if lo < first:
+                history.append(dict({"t": lo}, **{key: None for key in keys}))
+                continue
+            t = window(lo, lo + 10)
+            history.append(dict({"t": lo}, **{key: t[i] / 10 * scale[key] for i, key in enumerate(keys)}))
+        return {
+            "generated": int(now),
+            "status": up,
+            "rates": {key: last[i] / span * scale[key] for i, key in enumerate(keys)},
+            "history": history,
+            "feed": list(reversed(feed)),
+        }
+
+    def tick(self):
+        with self.lock:
+            now = time.time()
+            self._roll(now)
+            lost = self._confirm_outages(now)
+            self._flush_closing(now)
+        for source, since in lost:
+            if not self.stopping:
+                self.event(self.band.lost_text[source], when=since)
+
+    def save_state(self):
+        with self.lock:
+            state = {"hour": self.hour.to_json(), "day": self.day.to_json(),
+                     "hour_down_secs": round(getattr(self.hour, "down_secs", 0.0), 1),
+                     "day_down_secs": round(getattr(self.day, "down_secs", 0.0), 1),
+                     "progress": {k: dict(v) for k, v in self.progress.items()},
+                     "saved": round(time.time(), 1)}
+        path = self._path(f"{self.band.prefix}state.json")
+        try:
+            with open(path + ".tmp", "w") as f:
+                json.dump(state, f)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            log(f"could not save state: {e}")
+
+    def _load_state(self, now):
+        """Resume the hour and day a restart interrupted. Counting stopped when the state
+        was last saved (at a clean stop, or up to a minute before a crash), so that is the
+        gap. Like an input blip, a gap of up to BLIP seconds in all leaves the hour and
+        day complete; a longer one makes them partial."""
+        path = self._path(f"{self.band.prefix}state.json")
+        try:
+            with open(path) as f:
+                state = json.load(f)
+            saved = float(state.get("saved") or os.stat(path).st_mtime)   # older versions: the file's time
+        except (OSError, ValueError, TypeError):
+            return
+        gap = max(0.0, now - saved)
+        hour_marked = None                          # start of a resumed hour this gap made partial
+        prog = state.get("progress")
+        if isinstance(prog, dict):
+            oldest = self._floor(now, self.day_len) - self.day_len
+            self.progress = {k: v for k, v in prog.items()
+                             if isinstance(v, dict) and k.isdigit() and int(k) >= oldest}
+        for attr, length, kind in (("hour", self.period, "hourly"), ("day", self.day_len, "daily")):
+            cur = getattr(self, attr)               # created for this period, as started mid-period
+            if gap <= self.BLIP and saved < cur.start + length:
+                cur.partial = False                 # it began during a short gap, so missed at most the gap
+                cur.down_secs = max(0.0, now - max(cur.start, saved))
+            b = self.band.bucket.from_json(state.get(attr) or {})
+            if b is None:
+                continue
+            was_partial = bool(b.partial)
+            try:
+                b.down_secs = float(state.get(attr + "_down_secs") or 0) + max(0.0, min(now, b.start + length) - saved)
+            except (TypeError, ValueError):
+                b.down_secs = self.BLIP + 1
+            if attr == "hour" and b.down_secs > self.BLIP:
+                b.partial = True                    # over a minute lost in this hour, counting earlier drops
+                hour_marked = b.start
+            elif attr == "day" and (gap > self.BLIP or (hour_marked is not None and b.start <= hour_marked < b.start + length)):
+                b.partial = True                    # a long gap, or one of its hours is now partial
+            if b.start == self._floor(now, length):
+                setattr(self, attr, b)
+                log(f"resumed this {attr} from saved state after a {gap:.0f} s gap"
+                    + ("" if not b.partial else "; already partial" if was_partial else "; marked partial"))
+            elif b.start < self._floor(now, length):
+                self._write_row(kind, b)
+
+    def _read_rows(self, kind, limit):
+        def num(v):
+            return None if v == "" else int(v) if v.lstrip("-").isdigit() else float(v)
+
+        rows = deque(maxlen=limit)
+        try:
+            with open(self._csv(kind), newline="") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        rows.append({k: (r[k] if k in TEXT_FIELDS else num(r[k])) for k in self.fields})
+                    except (KeyError, ValueError, TypeError):
+                        continue
+        except OSError:
+            pass
+        rows = list(rows)
+        for r in rows:
+            r["partial"] = bool(r["partial"])
+        return rows
+
+    def snapshot(self, with_notes=True):
+        with self.lock:
+            self._roll(time.time())
+            hour = self.hour.row()
+            day = self.day.row()
+            up = dict(self.up)
+            found = bool(self.faup_cmd)
+            day_partial = bool(self.day.partial)
+            has_data = not self.day.empty()
+            h0, d0 = self.hour.start, self.day.start
+            today_at = self.progress.get(str(d0), {}).get(str(h0))
+            yday_at = self.progress.get(str(d0 - self.day_len), {}).get(str(h0 - self.day_len))
+        for r in (hour, day):
+            r["partial"] = True
+        compare = None
+        if today_at and yday_at and h0 != d0:
+            compare = {"at": h0, "today": today_at, "yesterday": yday_at}
+        hourly = self._read_rows("hourly", 24 * 32)
+        snap = {
+            "band": self.band.key,
+            "site": self.site,
+            "generated": int(time.time()),
+            "version": VERSION,
+            "period": self.period,
+            "day_len": self.day_len,
+            "peer": self.peer,
+            "status": dict(up, faup_found=found),
+            # 978 only shows on the page once there is a receiver or some history
+            "active": self.band.key == "1090" or any(up.values()) or has_data or bool(hourly),
+            "current_hour": hour,
+            "today": day,
+            "today_partial": day_partial,           # today's totals miss part of the day
+            "today_df_partial": bool(getattr(self.day, "df_partial", False)),
+            "decoder": getattr(getattr(self, "decoder_watch", None), "seen", None),
+            "vs_yesterday": compare,
+            "hourly": hourly,
+            "daily": self._read_rows("daily", 120),
+        }
+        if with_notes:
+            snap["notes"] = condense_events(read_notes(self.state_dir, time.time() - 32 * 86400))
+        return snap
+
+
+# ---------------------------------------------------------------- MLAT sync (PiAware's log)
+
+MLAT_FIELDS = ["time_epoch", "time_utc", "peers", "status", "positions_per_min",
+               "modes_used", "modes_total", "adsb_used", "adsb_total"]
+MLAT_SYNC = re.compile(r"Server status:\s+(?:synchronized with (\d+) nearby receivers?|(.+?))\s*$")
+MLAT_RESULTS = re.compile(r"Results:\s+([\d.]+) positions/minute")
+MLAT_AIRCRAFT = re.compile(r"Aircraft:\s+(\d+) of (\d+) Mode S, (\d+) of (\d+) ADS-B used")
+# PiAware restarts a decoder after an hour without messages:
+#   no new messages received in 3889 seconds, it might just be that there haven't been ...
+#   attempting to restart dump978..
+PIAWARE_QUIET = re.compile(r"no new messages received in (\d+) seconds")
+PIAWARE_RESTART = re.compile(r"attempting to restart (dump978|dump1090|readsb)")
+
+
+class MlatLog:
+    """PiAware's mlat-client statistics, as logged every 15 minutes, kept in mlat.csv.
+
+    "Server status: synchronized with N nearby receivers" starts a sample; the
+    "Results" and "Aircraft" lines that follow within a few seconds are added to it.
+    """
+    def __init__(self, state_dir, keep_days=0):
+        self.lock = threading.Lock()
+        self.path = os.path.join(state_dir, "mlat.csv")
+        self.keep_days = keep_days
+        self.state_dir = state_dir
+        self.pending = None
+        self.error = None
+        self.reading = False
+        self.last_time = 0
+        self.quiet = None                       # (time, seconds) from PiAware's latest "no new messages"
+        self.restarts = {"978": [], "1090": []}
+        for n in read_notes(state_dir, 0):
+            if n["text"].startswith("PiAware restarted") and n["band"] in self.restarts:
+                self.restarts[n["band"]].append(n["t"])
+        for r in self._rows():
+            self.last_time = max(self.last_time, r["time_epoch"])
+        self._prune()
+
+    def _rows(self):
+        out = []
+        try:
+            with open(self.path, newline="") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        row = {"time_epoch": int(r["time_epoch"]), "status": r.get("status") or ""}
+                        for k in ("peers", "positions_per_min", "modes_used", "modes_total", "adsb_used", "adsb_total"):
+                            v = r.get(k) or ""
+                            row[k] = None if v == "" else float(v) if "." in v else int(v)
+                        out.append(row)
+                    except (KeyError, ValueError, TypeError):
+                        continue
+        except OSError:
+            pass
+        return out
+
+    def _prune(self):
+        if self.keep_days <= 0:
+            return
+        cutoff = time.time() - self.keep_days * 86400
+        rows = self._rows()
+        kept = [r for r in rows if r["time_epoch"] >= cutoff]
+        if len(kept) == len(rows):
+            return
+        try:
+            with open(self.path + ".tmp", "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=MLAT_FIELDS, extrasaction="ignore")
+                w.writeheader()
+                for r in kept:
+                    w.writerow(dict(r, time_utc=datetime.datetime.fromtimestamp(
+                        r["time_epoch"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+            os.replace(self.path + ".tmp", self.path)
+        except OSError as e:
+            log(f"could not prune mlat.csv: {e}")
+
+    def _write(self, sample):
+        new = not os.path.exists(self.path)
+        try:
+            with open(self.path, "a", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=MLAT_FIELDS)
+                if new:
+                    w.writeheader()
+                w.writerow(dict(sample, time_utc=datetime.datetime.fromtimestamp(
+                    sample["time_epoch"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+            self.last_time = max(self.last_time, sample["time_epoch"])
+        except OSError as e:
+            log(f"could not write mlat.csv: {e}")
+
+    def flush(self, now=None):
+        """Write the pending sample once its follow-up lines have had time to arrive."""
+        with self.lock:
+            p = self.pending
+            if p and (now is None or now - p["time_epoch"] > 15):
+                self.pending = None
+                if p["time_epoch"] > self.last_time:
+                    self._write(p)
+
+    def line(self, t, msg):
+        with self.lock:
+            p = self.pending
+            if p and t - p["time_epoch"] > 15:
+                self.pending = None
+                if p["time_epoch"] > self.last_time:
+                    self._write(p)
+        m = MLAT_SYNC.search(msg)
+        if m:
+            self.flush()
+            peers = int(m.group(1)) if m.group(1) else (0 if "not synchronized" in (m.group(2) or "") else None)
+            status = "synchronized" if m.group(1) else (m.group(2) or "").strip()[:60]
+            with self.lock:
+                self.pending = {k: None for k in MLAT_FIELDS}
+                self.pending.update(time_epoch=int(t), peers=peers, status=status)
+            return
+        with self.lock:
+            p = self.pending
+            if not p or t - p["time_epoch"] > 15:
+                return
+            m = MLAT_RESULTS.search(msg)
+            if m:
+                p["positions_per_min"] = float(m.group(1))
+                return
+            m = MLAT_AIRCRAFT.search(msg)
+            if m:
+                p["modes_used"], p["modes_total"], p["adsb_used"], p["adsb_total"] = (int(x) for x in m.groups())
+
+    def restart_line(self, t, msg):
+        """Record PiAware restarting a decoder as a routine event (once, however often the
+        log is read)."""
+        m = PIAWARE_QUIET.search(msg)
+        if m:
+            self.quiet = (t, int(m.group(1)))
+            return
+        m = PIAWARE_RESTART.search(msg)
+        if not m:
+            return
+        band = "978" if m.group(1) == "dump978" else "1090"
+        if any(abs(t - x) < 120 for x in self.restarts[band]):
+            return
+        self.restarts[band].append(t)
+        secs = self.quiet[1] if self.quiet and 0 <= t - self.quiet[0] < 30 else None
+        if band == "978":
+            text = "PiAware restarted dump978-fa" + (f" after {_span_text(secs)} without UAT aircraft" if secs else "")
+        else:
+            text = "PiAware restarted the 1090 MHz decoder" + (f" after {_span_text(secs)} without messages" if secs else "")
+        try:
+            append_note(self.state_dir, "events.csv", text, "routine", t)
+        except OSError as e:
+            log(f"could not record event: {e}")
+
+    def snapshot(self, period):
+        rows = self._rows()
+        cutoff = time.time() - 32 * 86400
+        rows = [r for r in rows if r["time_epoch"] >= cutoff]
+        hours = {}
+        for r in rows:
+            if r["peers"] is None:
+                continue
+            hours.setdefault(int(r["time_epoch"] // period) * period, []).append(r)
+        hourly = []
+        for start in sorted(hours):
+            rs = hours[start]
+            peers = [r["peers"] for r in rs]
+            pos = [r["positions_per_min"] for r in rs if r["positions_per_min"] is not None]
+            modes = [r["modes_used"] for r in rs if r.get("modes_used") is not None]
+            hourly.append({"start_epoch": start, "avg": round(sum(peers) / len(peers), 1),
+                           "min": min(peers), "max": max(peers), "n": len(peers),
+                           "positions_per_min": round(sum(pos) / len(pos), 1) if pos else None,
+                           "modes_used": round(sum(modes) / len(modes), 1) if modes else None})
+        latest = None
+        if rows:
+            r = rows[-1]
+            latest = {"t": r["time_epoch"], "peers": r["peers"], "status": r["status"],
+                      "positions_per_min": r["positions_per_min"]}
+        return {"reading": self.reading, "error": self.error, "latest": latest, "hourly": hourly}
+
+
+def journal_lines(cmd, stop, timeout=120):
+    """(time, message) pairs from a finished journalctl -o json command."""
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, text=True)
+    except OSError:
+        return
+    end = time.time() + timeout
+    try:
+        for line in proc.stdout:
+            if stop.is_set() or time.time() > end:
+                break
+            try:
+                e = json.loads(line)
+                msg = e.get("MESSAGE")
+                if isinstance(msg, list):
+                    msg = bytes(msg).decode("utf-8", "replace")
+                yield int(e.get("__REALTIME_TIMESTAMP", 0)) / 1e6, msg or ""
+            except (ValueError, TypeError):
+                continue
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def scan_piaware_restarts(mlog, cmd, stop):
+    """Once: find PiAware's decoder restarts in the log's last 32 days, so routine
+    restarts from before this version are labelled too."""
+    flag = os.path.join(mlog.state_dir, "piaware-restarts.scanned")
+    if os.path.exists(flag):
+        return
+    lines = 0
+    for t, msg in journal_lines(cmd, stop):
+        lines += 1
+        if "restart" in msg or "no new messages" in msg:
+            mlog.restart_line(t, msg)
+    if lines and not stop.is_set():
+        try:
+            open(flag, "w").close()
+        except OSError:
+            pass
+
+
+def mlat_worker(mlog, override, stop):
+    """Follow PiAware's log with journalctl, starting where mlat.csv left off."""
+    warned = [False]
+    if not override:
+        now = int(time.time())
+        scan_piaware_restarts(mlog, ["journalctl", "-u", "piaware", "-o", "json", "--output-fields=MESSAGE",
+                                     "--no-pager", "--since", f"@{now - 32 * 86400}", "--until", f"@{now}"], stop)
+    while not stop.is_set():
+        since = mlog.last_time + 1 if mlog.last_time else int(time.time() - 32 * 86400)
+        if override:
+            cmd = shlex.split(override)
+        else:
+            cmd = ["journalctl", "-u", "piaware", "-o", "json", "--output-fields=MESSAGE",
+                   "--no-pager", "-f", "--since", f"@{since}"]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    stdin=subprocess.DEVNULL, text=True)
+        except OSError as e:
+            mlog.error = f"cannot run journalctl ({e})"
+            if not warned[0]:
+                log(f"MLAT sync: {mlog.error}")
+                warned[0] = True
+            stop.wait(300)
+            continue
+        mlog.reading = True
+        last_line = [time.time()]
+
+        def watch_stderr():
+            for err in proc.stderr:
+                if "insufficient permissions" in err or "not seeing messages" in err:
+                    mlog.error = ("fa-funnel cannot read PiAware's log; the service needs "
+                                  "SupplementaryGroups=systemd-journal")
+                    if not warned[0]:
+                        log("MLAT sync: " + mlog.error)
+                        warned[0] = True
+
+        def flush_when_idle():                  # the last sample has no next line to push it out
+            while proc.poll() is None and not stop.is_set():
+                stop.wait(5)
+                if time.time() - last_line[0] > 20:
+                    mlog.flush(time.time())
+
+        threading.Thread(target=watch_stderr, daemon=True).start()
+        threading.Thread(target=flush_when_idle, daemon=True).start()
+        try:
+            for line in proc.stdout:
+                last_line[0] = time.time()
+                if stop.is_set():
+                    break
+                try:
+                    e = json.loads(line)
+                    msg = e.get("MESSAGE")
+                    if isinstance(msg, list):
+                        msg = bytes(msg).decode("utf-8", "replace")
+                    t = int(e.get("__REALTIME_TIMESTAMP", 0)) / 1e6
+                except (ValueError, TypeError):
+                    continue
+                if msg and "mlat" in msg:
+                    mlog.line(t, msg)
+                    if "Server status" in msg and mlog.error and "cannot read" in mlog.error:
+                        mlog.error = None
+                elif msg and ("restart" in msg or "no new messages" in msg):
+                    mlog.restart_line(t, msg)
+        finally:
+            mlog.reading = False
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        mlog.flush()
+        if not stop.is_set():
+            stop.wait(30)
+
+
+# ---------------------------------------------------------------- workers
+
+def readsb_worker(col, host, port, stop):
+    while not stop.is_set():
+        try:
+            sock = socket.create_connection((host, port), timeout=5)
+        except OSError as e:
+            log(f"cannot connect to readsb at {host}:{port} ({e}); retrying in 10 s")
+            stop.wait(10)
+            continue
+        log(f"connected to readsb Beast output at {host}:{port}")
+        sock.settimeout(2.0)
+        col.set_up("readsb", True)
+        reader = BeastReader()
+        decoder = RsDecoder()
+        try:
+            while not stop.is_set():
+                try:
+                    data = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                if not data:
+                    log("readsb closed the connection")
+                    break
+                now = time.time()
+                items, unverified, frames, dfn, dfu = [], 0, 0, {}, {}
+                for t, fr in reader.feed(data):
+                    df = None
+                    if t != 0x31:
+                        frames += 1
+                        if fr[:6] != MLAT_BYTES:
+                            df = fr[7] >> 3
+                            dfn[df] = dfn.get(df, 0) + 1
+                    x = decoder.decode(t, fr, now)
+                    if x is UNVERIFIED:
+                        unverified += 1
+                        if df is not None:
+                            dfu[df] = dfu.get(df, 0) + 1
+                    elif x:
+                        items.append(x)
+                if items or unverified or frames:
+                    col.add_rs(now, items, unverified, frames, dfn, dfu)
+                decoder.expire(now)
+        except OSError as e:
+            log(f"readsb connection error: {e}")
+        finally:
+            sock.close()
+            col.set_up("readsb", False)
+        stop.wait(5)
+
+
+def faup_worker(col, override, stop, name="faup1090", finder=find_faup_cmd, parser=parse_faup):
+    warned = False
+    while not stop.is_set():
+        cmd = shlex.split(override) if override else finder()
+        if not cmd:
+            if not warned:
+                log(f"PiAware's {name} is not running; checking again every minute")
+                warned = True
+            stop.wait(60)
+            continue
+        warned = False
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, text=True, bufsize=1)
+        except OSError as e:
+            log(f"cannot start {name} copy ({e}); retrying in 60 s")
+            stop.wait(60)
+            continue
+        log(f"started {name} copy: " + shown_cmd(cmd))
+        col.faup_cmd = cmd
+        col.faup_proc = proc
+        col.set_up("faup", True)
+        try:
+            for line in proc.stdout:
+                parsed = parser(line)
+                if parsed:
+                    col.add_fa(time.time(), *parsed)
+                if stop.is_set():
+                    break
+        finally:
+            col.set_up("faup", False)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        if not stop.is_set():
+            log(f"{name} copy exited; restarting in 10 s")
+            stop.wait(10)
+
+
+def uat_worker(col, host, port, stop):
+    """Read dump978-fa's raw output: aircraft messages and ground station uplinks."""
+    warned = False
+    last_seen = 0.0                             # when a connection last ended
+    while not stop.is_set():
+        try:
+            sock = socket.create_connection((host, port), timeout=5)
+        except OSError as e:
+            if time.time() - last_seen < 120:   # just restarted (PiAware does this hourly when quiet)
+                stop.wait(3)
+                continue
+            if not warned:
+                log(f"no dump978-fa raw output at {host}:{port} ({e}); 978 MHz stays off until it appears")
+                warned = True
+            stop.wait(30)
+            continue
+        warned = False
+        log(f"connected to dump978-fa raw output at {host}:{port}")
+        sock.settimeout(2.0)
+        col.set_up("dump978", True)
+        buf = b""
+        try:
+            while not stop.is_set():
+                try:
+                    data = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                if not data:
+                    log("dump978-fa closed the connection")
+                    break
+                *lines, buf = (buf + data).split(b"\n")
+                if len(buf) > 65536:
+                    buf = b""
+                now = time.time()
+                downs, ups = [], []
+                for raw in lines:
+                    x = parse_uat_raw(raw.decode("ascii", "replace"))
+                    if x:
+                        (downs if x[0] == "down" else ups).append(x[1:])
+                if downs or ups:
+                    col.add_uat(now, downs, ups)
+        except OSError as e:
+            log(f"dump978-fa connection error: {e}")
+        finally:
+            sock.close()
+            col.set_up("dump978", False)
+            last_seen = time.time()
+        stop.wait(2)
+
+
+def ticker(cols, stop, watch=None):
+    """Closes periods, writes rows and saves state. An error here must never stop it,
+    or finished hours and days would stop being written."""
+    last_save = time.time()
+    while not stop.wait(1):
+        if watch:
+            try:
+                watch.check(time.time())
+            except Exception:
+                log("error while checking the decoder (carrying on):\n" + traceback.format_exc())
+        for col in cols:
+            try:
+                col.tick()
+            except Exception:
+                log("error while closing periods (carrying on):\n" + traceback.format_exc())
+        if time.time() - last_save >= 60:
+            for col in cols:
+                try:
+                    col.save_state()
+                except Exception:
+                    log("error while saving state (carrying on):\n" + traceback.format_exc())
+            last_save = time.time()
+
+
+def resilient(fn, name, stop):
+    """Run a worker; if it fails unexpectedly, log why and start it again."""
+    def run(*args):
+        while not stop.is_set():
+            try:
+                fn(*args)
+                return
+            except Exception:
+                log(f"{name} failed (restarting in 10 s):\n" + traceback.format_exc())
+                stop.wait(10)
+    return run
+
+
+def shown_cmd(cmd):
+    """A helper's command line for the log, with the receiver's position left out, so a log
+    pasted into a forum post doesn't give away where the receiver is."""
+    out, hide = [], False
+    for a in cmd:
+        if hide:
+            out.append("…"); hide = False
+        elif a in ("--lat", "--lon"):
+            out.append(a); hide = True
+        elif a.startswith(("--lat=", "--lon=")):
+            out.append(a.split("=", 1)[0] + "=…")
+        else:
+            out.append(a)
+    return " ".join(out)
+
+
+def receiver_location(col):
+    """The receiver's position from PiAware's faup1090 command line, if it has one."""
+    cmd = col.faup_cmd or []
+    try:
+        return float(cmd[cmd.index("--lat") + 1]), float(cmd[cmd.index("--lon") + 1])
+    except (ValueError, IndexError):
+        return None
+
+
+# ---------------------------------------------------------------- web page
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>readsb → FlightAware</title>
+<style>
+:root{color-scheme:light;--stripe:#f3f3f3;--surface:#ffffff;--page:#f9f9f9;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;--border:rgba(11,11,11,.10);
+--s1:#257de0;--s2:#f47230;--s3:#00b894;--site:#6a4ce2;--peer:#f2a600;--mlat:#ee7fac;--good:#0aac23;--bad:#dc3c3d;
+--r1:#cce3fd;--r2:#9dc8f7;--r3:#6aabf1;--r4:#338ced;--r5:#2370cd;--r6:#1757ac;--r7:#0e3d7e}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--stripe:#222222;--surface:#191919;--page:#0b0b0b;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--border:rgba(255,255,255,.10);
+--s1:#338ced;--s2:#e76624;--s3:#00a888;--site:#9887ef;--peer:#d28e05;--mlat:#e24d8b;
+--r1:#0e3d7e;--r2:#1757ac;--r3:#2370cd;--r4:#338ced;--r5:#519ced;--r6:#84b9f3;--r7:#cce3fd}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1200px;margin:0 auto;padding:24px}
+code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--grid);padding:1px 5px;border-radius:4px}
+a{color:inherit}
+.head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
+h1{font-size:22px;font-weight:600;margin:0 0 4px}
+h2{font-size:17px;font-weight:600;margin:32px 0 4px}
+h3{font-size:14px;font-weight:600;margin:0}
+.h3gap{margin:20px 0 8px}
+.sub,.note2{color:var(--ink2);margin:0 0 14px;font-size:13px}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{display:inline-flex;align-items:center;gap:6px;background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:4px 12px;font-size:13px}
+.chip .ic{font-weight:700}
+.chip.ok .ic{color:var(--good)}
+.chip.down .ic{color:var(--bad)}
+.card,.tile,.tablewrap,.lcard{background:var(--surface);border:1px solid var(--border);border-radius:8px}
+.card{padding:14px 16px;position:relative}
+.card .desc{color:var(--ink2);font-size:12px;margin:2px 0 8px}
+.card .empty{color:var(--ink2);font-size:13px;padding:40px 0;text-align:center}
+.livegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:12px}
+.lcard{padding:12px 14px;border-top:3px solid var(--acc,var(--axis))}
+.lcard .label,.tile .label{color:var(--ink2);font-size:13px}
+.lcard .value{font-size:26px;font-weight:600;margin:2px 0 4px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px;margin-top:12px}
+.tile{padding:12px 14px;border-top:3px solid var(--acc,var(--axis))}
+.tile .value{font-size:24px;font-weight:600;margin-top:2px}
+.tile .delta{font-size:12px;color:var(--ink);margin-top:2px}
+.tile .delta .when{color:var(--ink2)}
+.tile .note{color:var(--ink2);font-size:12px;margin-top:4px}
+.spark{display:block;margin-top:6px}
+.track{display:grid;grid-template-columns:90px 1fr;gap:12px;padding:10px 0;border-top:1px solid var(--grid)}
+.desc+.track{border-top:none}
+.tname{font-weight:600;padding-top:2px}
+.stage .slabel{display:flex;justify-content:space-between;gap:12px;font-size:13px;margin-bottom:4px}
+.stage .sval{font-weight:600;font-variant-numeric:tabular-nums}
+.bar{height:18px;background:var(--grid);border-radius:4px;overflow:hidden}
+.fill{height:100%;border-radius:0 4px 4px 0;min-width:3px}
+.tlink{color:var(--ink2);font-size:12px;margin:6px 0}
+.funnote{color:var(--ink2);font-size:12px;padding-top:8px;border-top:1px solid var(--grid)}
+.filters,.seg{display:flex;gap:6px;margin:4px 0 12px;flex-wrap:wrap}
+.filters button,.seg button{font:inherit;font-size:13px;padding:4px 12px;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--ink);cursor:pointer}
+.filters button[aria-pressed=true],.seg button[aria-pressed=true]{font-weight:600;border-color:var(--ink2)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(440px,100%),1fr));gap:12px}
+.grid .wide{grid-column:1/-1}
+.seg.dfseg{display:flex;flex-wrap:wrap;gap:4px;margin:2px 0 8px}
+.seg.dfseg button{padding:3px 9px;font-size:12px}
+.legend{display:flex;gap:16px;color:var(--ink2);font-size:12px;margin-bottom:4px;flex-wrap:wrap}
+.key{display:inline-block;width:14px;height:2px;border-radius:1px;vertical-align:middle;margin-right:6px}
+svg{display:block;overflow:visible}
+svg:focus{outline:2px solid var(--ink2);outline-offset:2px;border-radius:4px}
+.tip{position:absolute;pointer-events:none;background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.12);display:none;white-space:nowrap;z-index:3}
+.tip .t{color:var(--ink2);margin-bottom:2px}
+.tip .r{display:flex;align-items:center;gap:6px}
+.tip .r .key{margin-right:0}
+.tip .v{font-weight:600}
+.tip .n{color:var(--ink2)}
+.tip .nt{color:var(--ink);margin-top:4px;max-width:320px;white-space:normal}
+.hlegend{display:flex;align-items:center;gap:6px;color:var(--ink2);font-size:12px;margin-top:8px}
+.hlegend .sw{width:22px;height:10px;border-radius:2px}
+.tablewrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{padding:6px 7px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--grid)}
+th:first-child,td:first-child,th.left,td.left{text-align:left}
+th{color:var(--ink2);font-weight:600;white-space:normal;vertical-align:bottom;line-height:1.25}
+th.t-rs{background:color-mix(in srgb,var(--s1) 11%,transparent)}
+th.t-fa{background:color-mix(in srgb,var(--s2) 11%,transparent)}
+th.t-ratio{background:color-mix(in srgb,var(--s3) 11%,transparent)}
+th.t-site{background:color-mix(in srgb,var(--site) 11%,transparent)}
+th.t-peer{background:color-mix(in srgb,var(--peer) 14%,transparent)}
+tr.partial td,tr.muted td{color:var(--ink2)}
+tr.total td{font-weight:600}
+tr.alt td{background:var(--stripe)}
+.cmpbar{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}
+.daychips{display:flex;gap:6px;flex-wrap:wrap}
+#compare-pick{margin:8px 0 10px}
+.daychip{font:inherit;font-size:13px;line-height:1.25;padding:5px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--ink);cursor:pointer;text-align:left}
+.daychip small{display:block;font-size:11px;color:var(--ink2)}
+.daychip .tag{font-size:11px;font-weight:600;margin-left:6px}
+.daychip.base{border-color:var(--ink2);background:var(--stripe)}
+.daychip.test{border-color:var(--site);background:color-mix(in srgb,var(--site) 14%,var(--surface))}
+.daychip:hover{border-color:var(--ink2)}
+#compare tr.grp td{font-weight:600;background:transparent;padding-top:10px}
+#compare td.effect{font-weight:600}
+.mdbar{display:flex;justify-content:flex-end;gap:8px;margin:6px 0 0}
+.mdbar .btn{font-size:12px;padding:3px 10px}
+.mdbar textarea{width:100%;min-height:160px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:8px}
+.mdbar.open{flex-direction:column;align-items:stretch}
+td.left.nowrap{white-space:nowrap}
+#notes-more button,.more button{margin-top:8px}
+.tablewrap.scroll{max-height:70vh;overflow:auto}
+.tablewrap.scroll thead th{position:sticky;top:0;background:var(--surface);z-index:1}
+.btn,#notes-more button,.more button{font:inherit;font-size:13px;padding:5px 12px;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--ink);cursor:pointer;text-decoration:none;display:inline-block}
+.btn:hover,#notes-more button:hover,.more button:hover{border-color:var(--ink2)}
+.btn.primary{font-weight:600;border-color:var(--ink2)}
+.card .enlarge{position:absolute;top:10px;right:10px;width:28px;height:28px;padding:0;border-radius:6px;border:1px solid transparent;background:none;color:var(--ink2);font-size:16px;line-height:26px;cursor:pointer}
+.card .enlarge:hover,.card .enlarge:focus-visible{border-color:var(--border);color:var(--ink)}
+.card:has(.enlarge) > h3{padding-right:34px}
+@media (pointer:fine){.card svg.sharable{cursor:zoom-in}}
+.share{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.62);display:flex;align-items:center;justify-content:center;padding:16px}
+.share-box{background:var(--surface);border-radius:12px;padding:12px;max-width:min(1100px,100%);max-height:100%;display:flex;flex-direction:column;gap:10px;box-shadow:0 8px 30px rgba(0,0,0,.3)}
+.share-box img{display:block;max-width:100%;max-height:calc(100vh - 130px);object-fit:contain;margin:0 auto;border:1px solid var(--border);border-radius:6px}
+.share-box .wait{padding:60px 80px;color:var(--ink2)}
+.share-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.share-bar .hint{color:var(--ink2);font-size:12px;flex:1 1 220px}
+th.grp{text-align:left;color:var(--ink);border-left:1px solid var(--grid)}
+th .sorter{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer;text-align:inherit;line-height:inherit}
+th .sorter:hover .lbl{text-decoration:underline;text-underline-offset:2px}
+th .sorter:focus-visible{outline:2px solid var(--ink2);outline-offset:2px;border-radius:3px}
+th .sorter .arr{font-size:9px}
+th[aria-sort=ascending],th[aria-sort=descending]{color:var(--ink)}
+td.gstart,#peer-daily th.t-site{border-left:1px solid var(--grid)}
+td.left{text-align:left;white-space:normal}
+td.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+#feed td:nth-child(2),#feed th:nth-child(2),#feed td:nth-child(3),#feed th:nth-child(3){text-align:left}
+tr.fresh td{animation:fresh 3s ease-out}
+@keyframes fresh{from{background:color-mix(in srgb,var(--s2) 22%,transparent)}to{background:transparent}}
+@media (prefers-reduced-motion:reduce){tr.fresh td{animation:none}}
+.feedwrap{margin-top:0}
+.feedhead{padding:10px 12px 4px}
+.status{color:var(--ink2);font-size:12px;margin-top:24px}
+.sub .ver{white-space:nowrap}
+.seg.band{margin:10px 0 0}
+</style>
+</head>
+<body>
+<main>
+<header class="head">
+<div><h1 id="title">readsb → FlightAware</h1><p class="sub" id="sub">Loading…</p>
+<div class="seg band" id="band" role="group" aria-label="Frequency band" hidden><button type="button" data-b="1090">1090 MHz</button><button type="button" data-b="978">978 MHz UAT</button></div></div>
+<div class="chips" id="chips" aria-live="polite"></div>
+</header>
+
+<h2>Right now</h2>
+<p class="note2">Rates over the last 60 seconds; the small lines show the last 10 minutes. Updates every 10 seconds.</p>
+<div class="livegrid" id="live"></div>
+<div class="tablewrap feedwrap"><div class="feedhead"><h3>Latest dozen aircraft reported to FlightAware</h3></div><table id="feed"></table></div>
+<div id="stations-wrap" hidden><h3 class="h3gap">Ground stations heard (last 10 minutes)</h3>
+<p class="note2">FIS-B ground stations transmit all the time, so they are a steady check on the 978 MHz chain even when few aircraft are flying. Stations are numbered from the nearest rather than shown by position, and distances are rounded to the nearest 10 nm, so a screenshot can't place your receiver. This table is never shared with the comparison site.</p>
+<div class="tablewrap"><table id="stations"></table></div></div>
+
+<h2>Today so far (UTC)</h2>
+<p class="note2" id="today-note">FlightAware's daily stats use UTC days, so these line up with its stats page.</p>
+<div class="card" id="funnel"></div>
+<div class="tiles" id="tiles"></div>
+
+<h2>By day (UTC)</h2>
+<p class="note2">Compare with FlightAware's daily table. Grey rows are partial (the service was not running all day).</p>
+<div class="tablewrap"><table id="daily"></table></div>
+<div id="df-wrap" hidden><h3 class="h3gap">Messages by type today (UTC, so far)</h3>
+<p class="note2" id="df-note"></p>
+<div class="tablewrap"><table id="dftable"></table></div></div>
+<div id="peer-daily-wrap" hidden><h3 class="h3gap" id="peer-daily-title"></h3><p class="note2">Differences appear only for days both sites recorded in full; a partial day on either site would compare different spans of time.</p><div class="tablewrap"><table id="peer-daily"></table></div></div>
+<div id="compare-wrap" hidden><h3 class="h3gap">Compare periods</h3><p class="note2" id="compare-note"></p>
+<div id="compare-days"></div><p class="note2" id="compare-pick"></p>
+<div class="tablewrap"><table id="compare"></table></div><p class="note2" id="compare-foot"></p></div>
+
+<h2>Daily rhythm</h2>
+<p class="note2">The last 7 UTC days, hour by hour, shaded from low to high (scale under the chart). Outlined cells have no complete data.</p>
+<div class="card" id="heat"></div>
+
+<h2>By hour (UTC)</h2>
+<div class="filters" role="group" aria-label="Time range" id="filters">
+<button type="button" data-h="24">24 hours</button>
+<button type="button" data-h="48">48 hours</button>
+<button type="button" data-h="168">7 days</button>
+<button type="button" data-h="720">30 days</button>
+</div>
+<div class="grid">
+<div class="card" id="c-aircraft"></div>
+<div class="card" id="c-other"></div>
+<div class="card" id="c-pos"></div>
+<div class="card" id="c-reports"></div>
+<div class="card" id="c-passed"></div>
+<div class="card" id="c-yield"></div>
+<div class="card wide" id="c-df" hidden></div>
+</div>
+<div id="mlat-section" hidden>
+<h3 class="h3gap">MLAT synchronization</h3>
+<p class="note2" id="mlat-note"></p>
+<div class="grid"><div class="card" id="c-mlat"></div><div class="card" id="c-mlat-scatter"></div>
+<div class="card" id="c-mlat-pos"></div><div class="card" id="c-mlat-modes"></div></div>
+</div>
+<div id="peer-section" hidden>
+<h3 class="h3gap" id="peer-title"></h3>
+<p class="note2" id="peer-note"></p>
+<div class="grid">
+<div class="card" id="c-p1"></div>
+<div class="card" id="c-p2"></div>
+<div class="card" id="c-p3"></div>
+<div class="card" id="c-p7"></div>
+<div class="card" id="c-p5"></div>
+<div class="card" id="c-p8"></div>
+<div class="card" id="c-p9"></div>
+<div class="card" id="c-p4"></div>
+<div class="card wide" id="c-p6"></div>
+<div class="card wide" id="c-pdf" hidden></div>
+</div>
+</div>
+<h3 class="h3gap">Hourly table</h3>
+<div class="tablewrap" id="hourly-wrap"><table id="hourly"></table></div>
+<div class="more" id="hourly-more"></div>
+<h3 class="h3gap">Notes and Eventlog</h3>
+<p class="note2">Add a note with <code>sudo fa-funnel --note "what you changed"</code> (add <code>--at 14:00</code> for an earlier UTC time). Numbered notes and grey event lines appear on the hourly charts. Routine restarts, such as PiAware restarting a decoder after a quiet hour, are listed here but not drawn.</p>
+<div class="tablewrap"><table id="notes"></table></div>
+<div id="notes-more"></div>
+<p class="status" id="status"></p>
+<div class="share" id="share" hidden role="dialog" aria-modal="true" aria-label="Chart image to share">
+<div class="share-box"><div id="share-view"></div>
+<div class="share-bar"><span class="hint" id="share-hint">Right-click or long-press the image to copy or save it.</span>
+<button type="button" class="btn" id="share-copy" hidden>Copy image</button><a class="btn primary" id="share-dl" download>Download PNG</a><button type="button" class="btn" id="share-close">Close</button></div></div></div>
+</main>
+<script>
+"use strict";
+const NF=new Intl.NumberFormat("en-US");
+const SVGNS="http://www.w3.org/2000/svg";
+let DATA=null,LIVE=null,PEER=null,PEERERR=null,RANGE=48,HEAT="rs_aircraft",ALLNOTES=false,ALLHOURS=false,DFSEL="all",LASTBASE=null;
+const seenFeed=new Set();
+
+function s(tag,attrs,parent){const e=document.createElementNS(SVGNS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);if(parent)parent.appendChild(e);return e;}
+function h(tag,cls,text,parent){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;if(parent)parent.appendChild(e);return e;}
+function $(id){return document.getElementById(id);}
+function pct(a,b){return b>0?(100*a/b).toFixed(1)+"%":"–";}
+function rate(v){return v>=100?NF.format(Math.round(v)):v>=10?v.toFixed(1):v.toFixed(2);}
+function niceStep(max,n){const raw=max/n,p=Math.pow(10,Math.floor(Math.log10(raw)));for(const m of [1,2,2.5,5,10])if(raw<=m*p)return m*p;return 10*p;}
+function axisFmt(top,unit){
+  if(unit==="%")return v=>v+"%";
+  if(top>=1e6)return v=>v===0?"0":(+(v/1e6).toFixed(2))+"M";
+  if(top>=1e4)return v=>v===0?"0":(+(v/1e3).toFixed(1))+"K";
+  return v=>NF.format(v);
+}
+function utc(ep){return new Date(ep*1000);}
+function two(n){return String(n).padStart(2,"0");}
+function hms(ep){const d=utc(ep);return two(d.getUTCHours())+":"+two(d.getUTCMinutes())+":"+two(d.getUTCSeconds());}
+function dayLabel(ep){return utc(ep).toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric",timeZone:"UTC"});}
+function shortDay(ep){return utc(ep).toLocaleDateString("en-US",{month:"short",day:"numeric",timeZone:"UTC"});}
+function hourLabel(ep){const d=utc(ep);return d.getUTCHours()===0?utc(ep).toLocaleDateString("en-US",{month:"short",day:"numeric",timeZone:"UTC"}):two(d.getUTCHours())+":00";}
+function hourRange(ep,p){const a=utc(ep),b=utc(ep+p);return dayLabel(ep)+", "+two(a.getUTCHours())+":"+two(a.getUTCMinutes())+"–"+two(b.getUTCHours())+":"+two(b.getUTCMinutes())+" UTC";}
+function passed(r){return r&&r.rs_aircraft>0?100*r.fa_aircraft/r.rs_aircraft:null;}
+
+/* ---------- tooltip placement ---------- */
+// Try each candidate spot and keep the one that covers the fewest plotted points,
+// so the readout never sits on the line or dots it describes.
+// Value labels at the line ends, top to bottom in the order of the dots. Labels that would
+// overlap are moved apart (13 px) and kept inside the plot; equal values share one label.
+// The right margin holds about nine characters; longer values are shortened to millions.
+function endText(t,v){return t.length<=9||typeof v!=="number"||Math.abs(v)<1e6?t:(v/1e6).toFixed(Math.abs(v)>=1e8?0:1)+"M";}
+function endLabels(svg,labs,top,bottom){
+  const L=labs.slice().sort((a,b)=>a.y-b.y),out=[];
+  for(const l of L){const p=out[out.length-1];if(p&&p.t===l.t&&l.y-p.y<13)continue;out.push(Object.assign({},l,{ly:l.y}));}
+  const G=13;
+  for(let k=0;k<out.length;k++)out[k].ly=Math.max(out[k].ly,k?out[k-1].ly+G:top);
+  for(let k=out.length-1;k>=0;k--)out[k].ly=Math.min(out[k].ly,k<out.length-1?out[k+1].ly-G:bottom);
+  for(const l of out){const t=s("text",{x:l.x,y:l.ly+4,"font-size":11,fill:"var(--ink)","font-variant-numeric":"tabular-nums"},svg);t.textContent=l.t;}
+}
+function placeTip(tip,card,svg,W,anchors,occupied){
+  tip.style.display="block";
+  const sb=svg.getBoundingClientRect(),cb=card.getBoundingClientRect(),sc=sb.width/W,ox=sb.left-cb.left,oy=sb.top-cb.top;
+  const tw=tip.offsetWidth,th=tip.offsetHeight;
+  let best=null;
+  for(const a of anchors){
+    let [L,T]=a(tw,th,ox,oy,sc);
+    let cost=(L<4||L+tw>cb.width-4)?1e6:0;
+    L=Math.max(4,Math.min(cb.width-tw-4,L));
+    for(const [px,py] of occupied){const qx=ox+px*sc,qy=oy+py*sc;if(qx>=L-6&&qx<=L+tw+6&&qy>=T-6&&qy<=T+th+6)cost++;}
+    if(!best||cost<best.cost)best={L:L,T:T,cost:cost};
+  }
+  tip.style.left=best.L+"px";tip.style.top=best.T+"px";
+}
+
+/* ---------- small charts ---------- */
+function sparkline(parent,values,color,w){
+  const W=Math.max(60,w),H=34,pad=4,n=values.length;
+  const svg=s("svg",{class:"spark",width:W,height:H,viewBox:"0 0 "+W+" "+H,"aria-hidden":"true"},parent);
+  const vals=values.filter(v=>v!=null);if(vals.length<2)return svg;
+  let lo=Math.min(...vals),hi=Math.max(...vals);if(hi===lo){hi=lo+1;lo=Math.max(0,lo-1);}
+  const X=i=>pad+i*(W-2*pad)/(n-1),Y=v=>H-pad-(v-lo)/(hi-lo)*(H-2*pad);
+  let d="",pen=false;values.forEach((v,i)=>{if(v==null){pen=false;return;}d+=(pen?"L":"M")+X(i).toFixed(1)+" "+Y(v).toFixed(1)+" ";pen=true;});
+  s("path",{d:d,fill:"none",stroke:"var("+color+")","stroke-width":1.75,"stroke-linejoin":"round","stroke-linecap":"round"},svg);
+  let li=-1;for(let i=n-1;i>=0;i--)if(values[i]!=null){li=i;break;}
+  if(li>=0)s("circle",{cx:X(li),cy:Y(values[li]),r:3,fill:"var("+color+")",stroke:"var(--surface)","stroke-width":1.5},svg);
+  return svg;
+}
+
+function lineChart(card,cfg){
+  card.textContent="";
+  h("h3",null,cfg.title,card);
+  if(cfg.controls&&!card.classList.contains("export"))cfg.controls(card);
+  sharable(card,el=>lineChart(el,cfg),()=>{const P=cfg.period,xs=cfg.xs;return {when:rangeLabel()+" · one point per "+stepLabel(P)+" · "+spanText(xs,P),
+    notes:(cfg.notes||[]).filter(nt=>nt.kind==="note"&&xs.length&&nt.t>=xs[0]&&nt.t<xs[xs.length-1]+P),
+    events:(cfg.notes||[]).some(nt=>nt.kind==="event"&&xs.length&&nt.t>=xs[0]&&nt.t<xs[xs.length-1]+P)};});
+  h("div","desc",cfg.desc,card);
+  const n=cfg.xs.length,P=cfg.period;
+  const any=cfg.series.some(sr=>sr.values.some(v=>v!=null));
+  if(cfg.series.length>1){const lg=h("div","legend",null,card);for(const sr of cfg.series){const it=h("span",null,null,lg);const k=h("span","key",null,it);k.style.background="var("+sr.color+")";it.appendChild(document.createTextNode(sr.name));}}
+  if(!any){h("div","empty",cfg.empty||"No complete hours in this range yet. The first one appears after the next full UTC hour.",card);return;}
+  const allNotes=(cfg.notes||[]).filter(nt=>nt.t>=cfg.xs[0]&&nt.t<cfg.xs[n-1]+P),notes=allNotes.filter(nt=>nt.kind!=="routine");
+  // difference panel: first series against the second, per hour
+  const dm=cfg.diff&&cfg.series.length===2?cfg.diff.mode:null;
+  const dv=dm?cfg.series[0].values.map((a,i)=>{const b=cfg.series[1].values[i];if(a==null||b==null)return null;return dm==="abs"?a-b:b>0?100*(a-b)/b:null;}):null;
+  const hasD=!!dv&&dv.some(v=>v!=null),fd=v=>v==null?"–":dm==="abs"?(Math.round(v)===0?"0":(v>0?"+":"−")+NF.format(Math.abs(Math.round(v)))):(Math.abs(v)<0.05?"0.0%":(v>0?"+":"−")+Math.abs(v).toFixed(Math.abs(v)<10?1:0)+"%");
+  const W=Math.max(320,card.clientWidth-32),H0=notes.some(x=>x.kind==="note")?228:212,m={l:50,r:62,t:notes.some(x=>x.kind==="note")?28:12,b:26};
+  const pw=W-m.l-m.r,ph=H0-m.t-m.b,dTop=m.t+ph+28,dh=48,H=hasD?dTop+dh+26:H0,plotBottom=hasD?dTop+dh:m.t+ph;
+  let max=0;for(const sr of cfg.series)for(const v of sr.values)if(v!=null&&v>max)max=v;
+  if(cfg.minTop)max=Math.max(max,cfg.minTop);
+  // zoom: start the axis just below the lowest value (lines don't need a zero baseline)
+  let lo=0,mn=Infinity;if(cfg.zoom)for(const sr of cfg.series)for(const v of sr.values)if(v!=null&&v<mn)mn=v;
+  const step=cfg.zoom&&mn<Infinity?niceStep(Math.max(max-mn,1)*1.1,4):niceStep(max||1,4);
+  if(cfg.zoom&&mn<Infinity)lo=Math.max(0,Math.floor(mn/step)*step);
+  const top=Math.ceil((max||1)/step)*step;
+  const X=i=>m.l+(n<=1?pw:i*pw/(n-1)),Y=v=>m.t+ph-(v-lo)/(top-lo)*ph,XT=t=>X((t-cfg.xs[0])/P);
+  const svg=s("svg",{viewBox:"0 0 "+W+" "+H,width:W,height:H,tabindex:0,role:"img","aria-label":cfg.title+". Use the left and right arrow keys to read each hour."},card);
+  clickToShare(card,svg);
+  const fa=axisFmt(top,cfg.unit);
+  for(let v=lo;v<=top+1e-9;v+=step){const y=Y(v);s("line",{x1:m.l,x2:m.l+pw,y1:y,y2:y,stroke:v===lo?"var(--axis)":"var(--grid)","stroke-width":1,"shape-rendering":"crispEdges"},svg);const t=s("text",{x:m.l-8,y:y+4,"text-anchor":"end","font-size":11,fill:"var(--ink2)","font-variant-numeric":"tabular-nums"},svg);t.textContent=fa(+v.toFixed(2));}
+  const hstep=[1,2,3,6,12,24,48,72,96,168].find(st=>pw/(n/st)>=58)||168;
+  for(let i=0;i<n;i++){const x=cfg.xs[i],hr=utc(x).getUTCHours();if(hstep<24?hr%hstep:(hr!==0||Math.floor(x/86400)%(hstep/24)))continue;const t=s("text",{x:X(i),y:H-6,"text-anchor":"middle","font-size":11,fill:"var(--ink2)"},svg);t.textContent=hourLabel(x);}
+  if(hasD){
+    let M=0;for(const v of dv)if(v!=null)M=Math.max(M,Math.abs(v));
+    const ds=niceStep(Math.max(M,1),3),dt=Math.ceil(Math.max(M,1)/ds)*ds,YD=v=>dTop+dh/2-v/dt*(dh/2);
+    const lab=s("text",{x:m.l,y:dTop-9,"font-size":11,fill:"var(--ink2)"},svg);lab.textContent=cfg.diff.label+(dm==="abs"?", difference":", % difference");
+    for(const v of [dt,0,-dt]){const y=YD(v);s("line",{x1:m.l,x2:m.l+pw,y1:y,y2:y,stroke:v===0?"var(--axis)":"var(--grid)","stroke-width":1,"shape-rendering":"crispEdges"},svg);
+      const t=s("text",{x:m.l-8,y:y+4,"text-anchor":"end","font-size":11,fill:"var(--ink2)","font-variant-numeric":"tabular-nums"},svg);t.textContent=v===0?"0":fd(v);}
+    let d="",pen=false;dv.forEach((v,i)=>{if(v==null){pen=false;return;}d+=(pen?"L":"M")+X(i).toFixed(1)+" "+YD(v).toFixed(1)+" ";pen=true;});
+    s("path",{d:d,fill:"none",stroke:"var("+cfg.series[0].color+")","stroke-width":2,"stroke-linejoin":"round","stroke-linecap":"round"},svg);
+    dv.forEach((v,i)=>{if(v==null)return;const a=i>0?dv[i-1]:null,b=i<n-1?dv[i+1]:null;if(a==null&&b==null)s("circle",{cx:X(i),cy:YD(v),r:3,fill:"var("+cfg.series[0].color+")"},svg);});
+    let li=-1;for(let i=n-1;i>=0;i--)if(dv[i]!=null){li=i;break;}
+    if(li>=0){s("circle",{cx:X(li),cy:YD(dv[li]),r:4,fill:"var("+cfg.series[0].color+")",stroke:"var(--surface)","stroke-width":2},svg);
+      const t=s("text",{x:X(li)+9,y:YD(dv[li])+4,"font-size":11,fill:"var(--ink)"},svg);t.textContent=fd(dv[li]);}
+    cfg._YD=YD;
+  }
+  for(const nt of notes){
+    const x=XT(nt.t);
+    if(nt.kind==="note"){
+      s("line",{x1:x,x2:x,y1:m.t-10,y2:m.t+ph,stroke:"var(--ink2)","stroke-width":1},svg);
+      s("circle",{cx:x,cy:m.t-17,r:8,fill:"var(--surface)",stroke:"var(--ink2)","stroke-width":1.25},svg);
+      const t=s("text",{x:x,y:m.t-13.5,"text-anchor":"middle","font-size":10,"font-weight":600,fill:"var(--ink)"},svg);t.textContent=String(nt.n);
+    }else s("line",{x1:x,x2:x,y1:m.t,y2:m.t+ph,stroke:"var(--axis)","stroke-width":1},svg);
+  }
+  const ends=[];
+  for(const sr of cfg.series){
+    let d="",pen=false;
+    sr.values.forEach((v,i)=>{if(v==null){pen=false;return;}d+=(pen?"L":"M")+X(i).toFixed(1)+" "+Y(v).toFixed(1)+" ";pen=true;});
+    s("path",{d:d,fill:"none",stroke:"var("+sr.color+")","stroke-width":2,"stroke-linejoin":"round","stroke-linecap":"round"},svg);
+    sr.values.forEach((v,i)=>{if(v==null)return;const a=i>0?sr.values[i-1]:null,b=i<n-1?sr.values[i+1]:null;if(a==null&&b==null)s("circle",{cx:X(i),cy:Y(v),r:3,fill:"var("+sr.color+")"},svg);});
+    let li=-1;for(let i=n-1;i>=0;i--)if(sr.values[i]!=null){li=i;break;}
+    if(li>=0){s("circle",{cx:X(li),cy:Y(sr.values[li]),r:4,fill:"var("+sr.color+")",stroke:"var(--surface)","stroke-width":2},svg);ends.push({v:sr.values[li],i:li,y:Y(sr.values[li])});}
+  }
+  const occupied=[];
+  for(const sr of cfg.series)for(let i=0;i<n;i++){const v=sr.values[i];if(v==null)continue;occupied.push([X(i),Y(v)]);
+    const w=i+1<n?sr.values[i+1]:null;if(w!=null)for(let k=1;k<4;k++)occupied.push([X(i)+(X(i+1)-X(i))*k/4,Y(v)+(Y(w)-Y(v))*k/4]);}
+  endLabels(svg,ends.map(e=>({x:X(e.i)+9,y:e.y,t:endText(cfg.fmt(e.v),e.v)})),m.t+6,m.t+ph);
+  const cross=s("line",{y1:m.t,y2:plotBottom,stroke:"var(--ink2)","stroke-width":1,visibility:"hidden"},svg);
+  const dots=cfg.series.map(sr=>s("circle",{r:4,fill:"var("+sr.color+")",stroke:"var(--surface)","stroke-width":2,visibility:"hidden"},svg));
+  const ddot=hasD?s("circle",{r:4,fill:"var("+cfg.series[0].color+")",stroke:"var(--surface)","stroke-width":2,visibility:"hidden"},svg):null;
+  s("rect",{x:m.l-6,y:m.t,width:pw+12,height:plotBottom-m.t,fill:"transparent","pointer-events":"all"},svg);
+  const tip=h("div","tip",null,card);
+  let cur=-1;
+  function show(i){
+    if(i<0||i>=n)return;cur=i;const x=X(i);
+    cross.setAttribute("x1",x);cross.setAttribute("x2",x);cross.setAttribute("visibility","visible");
+    tip.textContent="";h("div","t",hourRange(cfg.xs[i],P),tip);
+    cfg.series.forEach((sr,k)=>{const v=sr.values[i];const r=h("div","r",null,tip);const key=h("span","key",null,r);key.style.background="var("+sr.color+")";h("span","v",v==null?"no data":cfg.fmt(v),r);h("span","n",sr.name,r);
+      if(v==null)dots[k].setAttribute("visibility","hidden");else{dots[k].setAttribute("cx",x);dots[k].setAttribute("cy",Y(v));dots[k].setAttribute("visibility","visible");}});
+    if(cfg.extra){const ex=cfg.extra(i);if(ex)h("div","n",ex,tip);}
+    if(hasD){h("div","n",cfg.diff.label+": "+fd(dv[i]),tip);if(dv[i]==null)ddot.setAttribute("visibility","hidden");else{ddot.setAttribute("cx",x);ddot.setAttribute("cy",cfg._YD(dv[i]));ddot.setAttribute("visibility","visible");}}
+    for(const nt of allNotes)if(nt.t>=cfg.xs[i]&&nt.t<cfg.xs[i]+P)h("div","nt",(nt.kind==="note"?"Note "+nt.n+": ":nt.kind==="routine"?"Routine: ":"Event: ")+nt.text+" ("+hms(nt.t).slice(0,5)+" UTC)",tip);
+    // above the plot (and its note markers), beside the crosshair: never on top of the lines
+    const above=(th,oy,sc)=>oy+(notes.some(z=>z.kind==="note")?m.t-27:m.t)*sc-th-4;
+    placeTip(tip,card,svg,W,[(tw,th,ox,oy,sc)=>[ox+x*sc+14,above(th,oy,sc)],(tw,th,ox,oy,sc)=>[ox+x*sc-tw-14,above(th,oy,sc)]],occupied);
+  }
+  function hide(){cur=-1;cross.setAttribute("visibility","hidden");dots.forEach(d=>d.setAttribute("visibility","hidden"));if(ddot)ddot.setAttribute("visibility","hidden");tip.style.display="none";}
+  svg.addEventListener("pointermove",e=>{const r=svg.getBoundingClientRect();const px=(e.clientX-r.left)*W/r.width;const i=n<=1?0:Math.round((px-m.l)/pw*(n-1));show(Math.max(0,Math.min(n-1,i)));});
+  svg.addEventListener("pointerleave",hide);
+  svg.addEventListener("focus",()=>show(cur>=0?cur:n-1));
+  svg.addEventListener("blur",hide);
+  svg.addEventListener("keydown",e=>{const c=cur<0?n-1:cur;if(e.key==="ArrowLeft"){show(Math.max(0,c-1));e.preventDefault();}else if(e.key==="ArrowRight"){show(Math.min(n-1,c+1));e.preventDefault();}else if(e.key==="Escape")hide();});
+}
+
+function scatterChart(card,cfg){
+  card.textContent="";
+  h("h3",null,cfg.title,card);h("div","desc",cfg.desc,card);
+  sharable(card,el=>scatterChart(el,cfg),()=>({when:cfg.when||"",notes:[]}));
+  const pts=cfg.points;
+  if(pts.length<3){h("div","empty",cfg.empty,card);return;}
+  const W=Math.max(320,card.clientWidth-32),H=232,m={l:50,r:20,t:12,b:42},pw=W-m.l-m.r,ph=H-m.t-m.b;
+  const mx=Math.max(...pts.map(p=>p.x)),my=Math.max(...pts.map(p=>p.y));
+  const sx=niceStep(mx||1,5),tx=Math.ceil((mx||1)/sx)*sx,sy=niceStep(my||1,4),ty=Math.ceil((my||1)/sy)*sy;
+  const X=v=>m.l+v/tx*pw,Y=v=>m.t+ph-v/ty*ph;
+  const svg=s("svg",{viewBox:"0 0 "+W+" "+H,width:W,height:H,tabindex:0,role:"img","aria-label":cfg.title+". Use the left and right arrow keys to read each point."},card);
+  clickToShare(card,svg);
+  const fy=axisFmt(ty),fx=axisFmt(tx);
+  for(let v=0;v<=ty+1e-9;v+=sy){const y=Y(v);s("line",{x1:m.l,x2:m.l+pw,y1:y,y2:y,stroke:v===0?"var(--axis)":"var(--grid)","stroke-width":1,"shape-rendering":"crispEdges"},svg);const t=s("text",{x:m.l-8,y:y+4,"text-anchor":"end","font-size":11,fill:"var(--ink2)"},svg);t.textContent=fy(v);}
+  for(let v=0;v<=tx+1e-9;v+=sx){const t=s("text",{x:X(v),y:m.t+ph+16,"text-anchor":"middle","font-size":11,fill:"var(--ink2)"},svg);t.textContent=fx(v);}
+  const xt=s("text",{x:m.l+pw/2,y:H-4,"text-anchor":"middle","font-size":11,fill:"var(--ink2)"},svg);xt.textContent=cfg.xlab;
+  const sorted=pts.slice().sort((a,b)=>a.x-b.x),occupied=sorted.map(p=>[X(p.x),Y(p.y)]);
+  if(cfg.fit)s("polyline",{points:cfg.fit.map(q=>X(q[0]).toFixed(1)+","+Y(q[1]).toFixed(1)).join(" "),fill:"none",stroke:"var(--ink2)","stroke-width":1.5,"stroke-dasharray":"5 4"},svg);
+  for(const p of sorted)s("circle",{cx:X(p.x),cy:Y(p.y),r:4,fill:"var("+cfg.color+")",stroke:"var(--surface)","stroke-width":1.5,"fill-opacity":0.85},svg);
+  const ring=s("circle",{r:7,fill:"none",stroke:"var(--ink)","stroke-width":2,visibility:"hidden"},svg);
+  s("rect",{x:m.l,y:m.t,width:pw,height:ph,fill:"transparent","pointer-events":"all"},svg);
+  const tip=h("div","tip",null,card);let cur=-1;
+  function show(i){if(i<0||i>=sorted.length)return;cur=i;const p=sorted[i];
+    ring.setAttribute("cx",X(p.x));ring.setAttribute("cy",Y(p.y));ring.setAttribute("visibility","visible");
+    tip.textContent="";h("div","t",p.label,tip);h("div","v",cfg.fmtX(p.x),tip);h("div","v",cfg.fmtY(p.y),tip);
+    const px=X(p.x),py=Y(p.y);
+    placeTip(tip,card,svg,W,[
+      (tw,th,ox,oy,sc)=>[ox+px*sc+12,oy+py*sc-th-10],(tw,th,ox,oy,sc)=>[ox+px*sc+12,oy+py*sc+10],
+      (tw,th,ox,oy,sc)=>[ox+px*sc-tw-12,oy+py*sc-th-10],(tw,th,ox,oy,sc)=>[ox+px*sc-tw-12,oy+py*sc+10],
+      (tw,th,ox,oy,sc)=>[ox+px*sc+12,oy+m.t*sc-th-4],(tw,th,ox,oy,sc)=>[ox+px*sc-tw-12,oy+m.t*sc-th-4]],occupied);}
+  function hide(){cur=-1;ring.setAttribute("visibility","hidden");tip.style.display="none";}
+  svg.addEventListener("pointermove",e=>{const r=svg.getBoundingClientRect(),px=(e.clientX-r.left)*W/r.width,py=(e.clientY-r.top)*H/r.height;let best=-1,bd=400;
+    sorted.forEach((p,i)=>{const d=(X(p.x)-px)**2+(Y(p.y)-py)**2;if(d<bd){bd=d;best=i;}});if(best<0)hide();else show(best);});
+  svg.addEventListener("pointerleave",hide);svg.addEventListener("focus",()=>show(cur>=0?cur:sorted.length-1));svg.addEventListener("blur",hide);
+  svg.addEventListener("keydown",e=>{const c=cur<0?sorted.length-1:cur;if(e.key==="ArrowLeft"){show(Math.max(0,c-1));e.preventDefault();}else if(e.key==="ArrowRight"){show(Math.min(sorted.length-1,c+1));e.preventDefault();}else if(e.key==="Escape")hide();});
+}
+// y = a + b*min(x, k): rises with x up to a knee k, then flat. Returns the best knee,
+// or null when there are too few hours on either side or a straight line fits as well.
+function hinge(pts){
+  const n=pts.length;if(n<8)return null;
+  const lin=fit(pts.map(p=>[p.x,p.y]));
+  let best=null;
+  for(const k of [...new Set(pts.map(p=>p.x))].sort((a,b)=>a-b)){
+    const below=pts.filter(p=>p.x<k).length,above=n-below;if(below<3||above<3)continue;
+    const f=fit(pts.map(p=>[Math.min(p.x,k),p.y]));if(!f||f.b<=0)continue;
+    if(!best||f.sse<best.sse)best={k:k,a:f.a,b:f.b,sse:f.sse,above:above};
+  }
+  if(!best||!lin||best.sse>0.7*lin.sse)return null;
+  return best;
+}
+function fit(xy){
+  const n=xy.length;let sx=0,sy=0,sxx=0,sxy=0;for(const [x,y] of xy){sx+=x;sy+=y;sxx+=x*x;sxy+=x*y;}
+  const den=n*sxx-sx*sx;if(den<=0)return null;
+  const b=(n*sxy-sx*sy)/den,a=(sy-b*sx)/n;let sse=0;for(const [x,y] of xy)sse+=(y-a-b*x)**2;return {a:a,b:b,sse:sse};
+}
+function roundTo(v,st){return Math.round(v/st)*st;}
+function pearson(pts){
+  const n=pts.length;if(n<3)return null;
+  const mx=pts.reduce((a,p)=>a+p.x,0)/n,my=pts.reduce((a,p)=>a+p.y,0)/n;
+  let sxy=0,sxx=0,syy=0;for(const p of pts){sxy+=(p.x-mx)*(p.y-my);sxx+=(p.x-mx)**2;syy+=(p.y-my)**2;}
+  return sxx>0&&syy>0?sxy/Math.sqrt(sxx*syy):null;
+}
+
+/* ---------- bands ---------- */
+let BAND=location.hash==="#978"?"978":"1090",STATIONS=null,MLATBY=new Map();
+function D(){return BAND==="978"&&DATA&&DATA.uat?DATA.uat:DATA;}
+function L(){return LIVE?(BAND==="978"?LIVE.uat||null:LIVE):null;}
+function PD(){if(!PEER)return null;if(BAND!=="978")return PEER;return PEER.uat&&PEER.uat.active?PEER.uat:null;}
+function uatActive(){return !!(DATA&&DATA.uat&&DATA.uat.active);}
+const nf=v=>NF.format(v);
+function plural(n,one,many){return NF.format(n)+" "+(n===1?one:many);}
+function track(parent,name,stages,link){
+  const tr=h("div","track",null,parent);h("div","tname",name,tr);const body=h("div",null,null,tr);const max=stages[0][1]||1;
+  stages.forEach((st,i)=>{if(i===1)h("div","tlink","↓ "+link,body);const row=h("div","stage",null,body);const lab=h("div","slabel",null,row);h("span",null,st[0],lab);h("span","sval",NF.format(st[1]),lab);
+    const bar=h("div","bar",null,row);const fill=h("div","fill",null,bar);fill.style.width=Math.min(100,100*st[1]/max)+"%";fill.style.background="var("+st[2]+")";});
+}
+function passed978(r){return r&&r.rs_own>0?100*r.fa_own/r.rs_own:null;}
+function tmPassed(r){return r&&r.rs_track_min>0?100*r.track_min_matched/r.rs_track_min:null;}
+function trackRow(el,t,dec){
+  track(el,"Track",[["Aircraft-minutes with a position from "+dec,t.rs_track_min||0,"--s1"],["Of those, minutes with a position sent to FlightAware",t.track_min_matched||0,"--s2"]],
+    t.rs_track_min>0?pct(t.track_min_matched,t.rs_track_min)+" of those minutes reached FlightAware":"no positions yet");
+}
+function perThousand(t){return t.rs_positions>0?NF.format(Math.round(1000*t.fa_reports/t.rs_positions))+" reports for every 1,000 position messages; FlightAware's stats count these reports as positions reported":"no position messages yet";}
+const FA="to FlightAware";
+const CFG={
+ "1090":{
+  title:"readsb → FlightAware",dec:"readsb",src:"readsb",faup:"faup1090",csv:"",
+  live:[
+    {k:"msgs",label:"Messages per second",note:"every Mode S message readsb forwards",color:"--s1",fmt:rate},
+    {k:"pos",label:"Position messages per second",note:"ADS-B positions decoded",color:"--s1",fmt:rate},
+    {k:"reports",label:"Reports to FlightAware per minute",note:"PiAware's summary reports",color:"--s2",fmt:v=>NF.format(Math.round(v))},
+    {k:"unv",label:"Unverified replies per second",note:"likely noise, not aircraft",color:"--ink2",fmt:rate}],
+  feedKind:f=>f.adsb?"ADS-B":"Mode S",
+  funnel(el,t){
+    trackRow(el,t,"readsb");
+    track(el,"Aircraft",[["Aircraft heard by readsb",t.rs_aircraft,"--s1"],["Aircraft reported to FlightAware",t.fa_aircraft,"--s2"]],pct(t.fa_aircraft,t.rs_aircraft)+" of heard aircraft reported");
+    track(el,"Messages",[["Position messages decoded by readsb",t.rs_positions,"--s1"],["Reports sent to FlightAware",t.fa_reports,"--s2"]],perThousand(t));
+    h("div","funnote","Not counted as aircraft: "+nf(t.rs_ap_unverified)+" unverified replies, almost always noise.",el);},
+  tiles:[
+    {label:"Track minutes passed",color:"--s3",v:tmPassed,fmt:v=>v==null?"–":v.toFixed(1)+"%",pts:true,n:r=>r.rs_track_min,note:t=>nf(t.track_min_matched||0)+" of "+nf(t.rs_track_min||0)+" aircraft-minutes reached FlightAware"},
+    {label:"Aircraft heard (readsb)",color:"--s1",v:r=>r.rs_aircraft,fmt:nf,note:t=>nf(t.rs_adsb)+" ADS-B · "+nf(t.rs_modes)+" Mode S only"},
+    {label:"Aircraft to FlightAware",color:"--s2",v:r=>r.fa_aircraft,fmt:nf,note:t=>nf(faAdsb(t))+" ADS-B · "+nf(faOther(t))+" Other"},
+    {label:"Aircraft passed",color:"--s3",v:passed,fmt:v=>v==null?"–":v.toFixed(1)+"%",pts:true,n:r=>r.rs_aircraft,note:()=>"reported ÷ heard; falls when the decoder adds noise"},
+    {label:"Reports to FlightAware",color:"--s2",v:r=>r.fa_reports,fmt:nf,note:t=>nf(t.fa_reports_pos)+" with a position · "+nf(faNoPos(t))+" without"},
+    {label:"Unverified replies (readsb)",color:"--ink2",v:r=>r.rs_ap_unverified,fmt:nf,note:()=>"messages not tied to a confirmed aircraft"}],
+  cols:[
+    ["Aircraft · readsb","t-rs",r=>nf(r.rs_aircraft)],["Aircraft · to FA","t-fa",r=>nf(r.fa_aircraft)],["Passed","t-ratio",r=>pct(r.fa_aircraft,r.rs_aircraft)],["Track passed","t-ratio",r=>pct(r.track_min_matched,r.rs_track_min)],
+    ["ADS-B · readsb","t-rs",r=>nf(r.rs_adsb)],["ADS-B · to FA","t-fa",r=>nf(faAdsb(r))],["Mode S only · readsb","t-rs",r=>nf(r.rs_modes)],
+    ["Other · to FA","t-fa",r=>nf(faOther(r))],["Position msgs · readsb","t-rs",r=>nf(r.rs_positions)],["Reports · to FA","t-fa",r=>nf(r.fa_reports)],
+    ["With position · to FA","t-fa",r=>nf(r.fa_reports_pos)],["Decoder","left",r=>r.decoder||"–","left nowrap"]],
+  heats:[
+    {k:"rs_aircraft",label:"Aircraft heard",v:r=>r.rs_aircraft,fmt:v=>nf(Math.round(v))+" aircraft heard"},
+    {k:"fa_aircraft",label:"Aircraft reported",v:r=>r.fa_aircraft,fmt:v=>nf(Math.round(v))+" aircraft reported to FlightAware"},
+    {k:"track",label:"Track passed",pc:true,v:tmPassed,fmt:v=>v.toFixed(1)+"% of aircraft-minutes reached FlightAware"},
+    {k:"passed",label:"Aircraft passed",pc:true,v:passed,fmt:v=>v.toFixed(1)+"% of aircraft heard were reported"},
+    {k:"unv",label:"Unverified replies",v:r=>r.rs_ap_unverified,fmt:v=>nf(Math.round(v))+" unverified replies"},
+    {k:"mlat",label:"MLAT sync",v:r=>{const x=MLATBY.get(r.start_epoch);return x?x.avg:null;},fmt:v=>nf(Math.round(v))+" receivers in MLAT sync (hourly average)"}],
+  charts:val=>[
+    ["c-aircraft",{title:"Aircraft per hour",desc:"Unique aircraft heard by readsb, and unique aircraft in the reports sent to FlightAware",fmt:nf,
+      series:[{name:"readsb",color:"--s1",values:val(r=>r.rs_aircraft)},{name:FA,color:"--s2",values:val(r=>r.fa_aircraft)}]}],
+    ["c-other",{title:"Mode S only and Other aircraft per hour",desc:"readsb: aircraft heard without ADS-B · to FlightAware: aircraft reported without a position, which FlightAware's stats page counts as Other",fmt:nf,
+      series:[{name:"readsb",color:"--s1",values:val(r=>r.rs_modes)},{name:FA,color:"--s2",values:val(faOther)}]}],
+    ["c-pos",{title:"Position messages decoded per hour (readsb)",desc:"ADS-B airborne and surface position messages",fmt:nf,series:[{name:"readsb",color:"--s1",values:val(r=>r.rs_positions)}]}],
+    ["c-reports",{title:"Reports sent to FlightAware per hour",desc:"PiAware's summary reports; FlightAware's stats count these as positions reported",fmt:nf,series:[{name:FA,color:"--s2",values:val(r=>r.fa_reports)}]}],
+    ["c-passed",{title:"Track minutes reaching FlightAware",desc:"Share of aircraft-minutes with a readsb position that also had a position sent to FlightAware",unit:"%",minTop:100,zoom:true,fmt:v=>v.toFixed(1)+"%",
+      series:[{name:"track passed",color:"--s3",values:val(tmPassed)}]}],
+    ["c-yield",{title:"Aircraft passed to FlightAware",desc:"Aircraft reported ÷ aircraft heard, per hour; falls when the decoder adds noise",unit:"%",minTop:100,zoom:true,fmt:v=>v.toFixed(1)+"%",series:[{name:"passed",color:"--s3",values:val(passed)}]}]],
+  compare:[
+    ["FlightAware"],
+    ["Track minutes sent to FlightAware",r=>r.rs_track_min>0?r.track_min_matched:null],
+    ["Aircraft reported",r=>r.fa_aircraft],
+    ["ADS-B aircraft reported",r=>r.fa_aircraft_pos],
+    ["Other aircraft reported",r=>r.fa_aircraft_pos!=null?r.fa_aircraft-r.fa_aircraft_pos:null],
+    ["Position reports",r=>r.fa_reports_pos],
+    ["Other reports",faNoPos],
+    ["All reports",r=>r.fa_reports],
+    ["readsb"],
+    ["Verified messages",r=>vmsg(r)],
+    ...[17,11,0,4,16,5,20,21].map(d=>["Verified DF"+d,r=>vmsg(r,d)]),
+    ["ADS-B aircraft heard",r=>r.rs_adsb],
+    ["Mode S only aircraft heard",r=>r.rs_modes],
+    ["Position messages decoded",r=>r.rs_positions],
+    ["Unverified replies",r=>r.rs_ap_unverified],
+    ["MLAT (hourly averages)"],
+    ["MLAT positions per minute",null,"positions_per_min"],
+    ["Mode S aircraft used for MLAT",null,"modes_used"],
+    ["Nearby receivers in MLAT sync",null,"avg"]],
+  peerGroups:pair=>[pair("Decoder",r=>r.decoder,false,true),pair("Aircraft to FA",r=>r.fa_aircraft,true),pair("Track min to FA",r=>r.track_min_matched||0,true),
+    pair("Position reports",r=>r.fa_reports_pos,true),pair("Other reports",faNoPos,true),pair("Other aircraft to FA",faOther,true),
+    pair("Verified messages",r=>vmsg(r),true),pair("Mode S only heard",r=>r.rs_modes,true),pair("Unverified replies",r=>r.rs_ap_unverified,false)],
+  peerCharts:pair=>[
+    ["c-p1",{title:"Aircraft reported to FlightAware",desc:"Unique aircraft per hour in each site's reports",fmt:nf,diff:"pct",series:pair(r=>r.fa_aircraft)}],
+    ["c-p2",{title:"Track minutes sent to FlightAware",desc:"Aircraft-minutes per hour with a position each site sent to FlightAware",fmt:nf,diff:"pct",series:pair(r=>r.rs_track_min>0?r.track_min_matched:null)}],
+    ["c-p3",{title:"Position reports sent to FlightAware",desc:"Reports per hour that carried a position; FlightAware's stats page counts these as ADS-B positions",fmt:nf,diff:"pct",series:pair(r=>r.fa_reports_pos)}],
+    ["c-p7",{title:"Other reports sent to FlightAware",desc:"Reports per hour without a position (altitude, identity, speed and the like); FlightAware's stats page counts these as Other positions",fmt:nf,diff:"pct",series:pair(faNoPos)}],
+    ["c-p5",{title:"ADS-B aircraft heard (readsb)",desc:"Unique ADS-B addresses per hour; compare with Aircraft reported above",fmt:nf,diff:"abs",series:pair(r=>r.rs_adsb)}],
+    ["c-p8",{title:"Mode S only aircraft heard (readsb)",desc:"Unique aircraft per hour heard without ADS-B: radar replies and all-call replies only",fmt:nf,diff:"abs",series:pair(r=>r.rs_modes)}],
+    ["c-p9",{title:"Other aircraft reported to FlightAware",desc:"Aircraft per hour reported without a position, which FlightAware's stats page counts as Other",fmt:nf,diff:"abs",series:pair(faOther)}],
+    ["c-p4",{title:"Position messages decoded (readsb)",desc:"ADS-B position messages per hour; the cleanest measure of what each decoder gets from the same antenna",fmt:nf,diff:"pct",series:pair(r=>r.rs_positions)}],
+    ["c-p6",{title:"Unverified replies",desc:"Messages not tied to a confirmed aircraft, per hour",fmt:nf,diff:"pct",series:pair(r=>r.rs_ap_unverified)}]],
+ },
+ "978":{
+  title:"dump978 → FlightAware",dec:"dump978",src:"dump978",faup:"faup978",csv:"uat_",
+  live:[
+    {k:"msgs",label:"Aircraft messages per minute",note:"from aircraft and ground-station rebroadcasts",color:"--s1",fmt:v=>NF.format(Math.round(v))},
+    {k:"up",label:"Ground station uplinks per second",note:"FIS-B broadcasts, steady whatever the traffic",color:"--s1",fmt:rate},
+    {k:"reports",label:"Reports to FlightAware per minute",note:"faup978's summary reports",color:"--s2",fmt:v=>NF.format(Math.round(v))},
+    {label:"Aircraft signal",note:"average over the last minute",color:"--ink2",val:r=>r.rssin>0?r.rssi/r.rssin:null,fmt:v=>v==null?"–":v.toFixed(1)+" dBFS"}],
+  feedKind:f=>f.adsb?"UAT ADS-B":"TIS-B / ADS-R",
+  funnel(el,t){
+    trackRow(el,t,"dump978");
+    track(el,"Aircraft",[["UAT aircraft heard by dump978",t.rs_own,"--s1"],["UAT aircraft reported to FlightAware",t.fa_own,"--s2"]],pct(t.fa_own,t.rs_own)+" of heard UAT aircraft reported");
+    track(el,"Messages",[["Position messages decoded by dump978",t.rs_positions,"--s1"],["Reports sent to FlightAware",t.fa_reports,"--s2"]],perThousand(t));
+    h("div","funnote","Also heard: "+plural(t.rs_rebroadcast,"target","targets")+" rebroadcast by ground stations (TIS-B or ADS-R). PiAware doesn't forward rebroadcasts to FlightAware, so they're left out above. Ground stations heard today: "+nf(t.up_stations)+", sending "+plural(t.up_messages,"uplink","uplinks")+".",el);},
+  tiles:[
+    {label:"Track minutes passed",color:"--s3",v:tmPassed,fmt:v=>v==null?"–":v.toFixed(1)+"%",pts:true,n:r=>r.rs_track_min,note:t=>nf(t.track_min_matched||0)+" of "+nf(t.rs_track_min||0)+" aircraft-minutes reached FlightAware"},
+    {label:"UAT aircraft heard (dump978)",color:"--s1",v:r=>r.rs_own,fmt:nf,note:t=>"plus "+plural(t.rs_rebroadcast,"rebroadcast target","rebroadcast targets")},
+    {label:"UAT aircraft to FlightAware",color:"--s2",v:r=>r.fa_own,fmt:nf,note:()=>"rebroadcasts are not forwarded"},
+    {label:"UAT aircraft passed",color:"--s3",v:passed978,fmt:v=>v==null?"–":v.toFixed(1)+"%",pts:true,n:r=>r.rs_own,note:()=>"reported ÷ heard"},
+    {label:"Reports to FlightAware",color:"--s2",v:r=>r.fa_reports,fmt:nf,note:t=>nf(t.fa_reports_pos)+" with position"},
+    {label:"Ground station uplinks",color:"--ink2",v:r=>r.up_messages,fmt:nf,note:t=>"from "+plural(t.up_stations,"station","stations")+" · "+pct(t.up_fec,t.up_messages)+" needed correction"}],
+  cols:[
+    // own-UAT aircraft first: Passed and Track passed are worked out on them, since rebroadcasts never reach FlightAware
+    ["Own · dump978","t-rs",r=>nf(r.rs_own)],["Own · to FA","t-fa",r=>nf(r.fa_own)],["Passed","t-ratio",r=>pct(r.fa_own,r.rs_own)],["Track passed","t-ratio",r=>pct(r.track_min_matched,r.rs_track_min)],
+    ["Rebroadcast · dump978","t-rs",r=>nf(r.rs_rebroadcast)],["Rebroadcast · to FA","t-fa",r=>nf(r.fa_rebroadcast)],
+    ["All targets · dump978","t-rs",r=>nf(r.rs_aircraft)],["All targets · to FA","t-fa",r=>nf(r.fa_aircraft)],["Reports · to FA","t-fa",r=>nf(r.fa_reports)],["Uplinks","t-rs",r=>nf(r.up_messages)]],
+  heats:[
+    {k:"rs_aircraft",label:"UAT aircraft heard",v:r=>r.rs_own,fmt:v=>nf(Math.round(v))+" UAT aircraft heard"},
+    {k:"fa_aircraft",label:"UAT aircraft reported",v:r=>r.fa_own,fmt:v=>nf(Math.round(v))+" UAT aircraft reported to FlightAware"},
+    {k:"track",label:"Track passed",pc:true,v:tmPassed,fmt:v=>v.toFixed(1)+"% of aircraft-minutes reached FlightAware"},
+    {k:"passed",label:"Aircraft passed",pc:true,v:passed978,fmt:v=>v.toFixed(1)+"% of UAT aircraft heard were reported"},
+    {k:"uplinks",label:"Ground station uplinks",v:r=>r.up_messages,fmt:v=>nf(Math.round(v))+" uplinks from ground stations"}],
+  charts:val=>[
+    ["c-aircraft",{title:"UAT aircraft per hour",desc:"Aircraft sending their own UAT: heard by dump978, and in the reports sent to FlightAware",fmt:nf,
+      series:[{name:"dump978",color:"--s1",values:val(r=>r.rs_own)},{name:FA,color:"--s2",values:val(r=>r.fa_own)}]}],
+    ["c-other",{title:"Rebroadcast targets per hour (dump978)",desc:"TIS-B and ADS-R targets sent by ground stations; PiAware doesn't forward these",fmt:nf,
+      series:[{name:"dump978",color:"--s1",values:val(r=>r.rs_rebroadcast)}]}],
+    ["c-pos",{title:"Track minutes reaching FlightAware",desc:"Share of aircraft-minutes with a dump978 position that also had a position sent to FlightAware",unit:"%",minTop:100,zoom:true,fmt:v=>v.toFixed(1)+"%",
+      series:[{name:"track passed",color:"--s3",values:val(tmPassed)}]}],
+    ["c-reports",{title:"Reports sent to FlightAware per hour",desc:"faup978's summary reports; FlightAware's stats count these under ADS-B UAT",fmt:nf,series:[{name:FA,color:"--s2",values:val(r=>r.fa_reports)}]}],
+    ["c-passed",{title:"Ground station uplinks per hour (dump978)",desc:"Ground stations transmit all the time, so a drop here points to reception, not traffic",fmt:nf,series:[{name:"dump978",color:"--s1",values:val(r=>r.up_messages)}]}],
+    ["c-yield",{title:"Aircraft messages needing error correction",desc:"Share of aircraft messages dump978 had to repair; a rise means weaker or noisier reception",unit:"%",fmt:v=>v.toFixed(1)+"%",
+      series:[{name:"needing correction",color:"--s3",values:val(r=>r.rs_messages>0?100*r.rs_fec/r.rs_messages:null)}]}]],
+  compare:[
+    ["FlightAware"],
+    ["Track minutes sent to FlightAware",r=>r.rs_track_min>0?r.track_min_matched:null],
+    ["Own-UAT aircraft reported",r=>r.fa_own],
+    ["Reports",r=>r.fa_reports],
+    ["Position reports",r=>r.fa_reports_pos],
+    ["dump978"],
+    ["Own-UAT aircraft heard",r=>r.rs_own],
+    ["Aircraft messages",r=>r.rs_messages],
+    ["Ground station uplinks",r=>r.up_messages]],
+  peerGroups:pair=>[pair("Aircraft to FA",r=>r.fa_aircraft,true),pair("Track min to FA",r=>r.track_min_matched||0,true),pair("Reports to FA",r=>r.fa_reports,true),pair("Uplinks",r=>r.up_messages,true)],
+  peerCharts:pair=>[
+    ["c-p1",{title:"Aircraft reported to FlightAware",desc:"Unique aircraft per hour in each site's 978 reports",fmt:nf,diff:"abs",series:pair(r=>r.fa_aircraft)}],
+    ["c-p2",{title:"Track minutes sent to FlightAware",desc:"Aircraft-minutes per hour with a position each site sent to FlightAware",fmt:nf,diff:"abs",series:pair(r=>r.rs_track_min>0?r.track_min_matched:null)}],
+    ["c-p3",{title:"Reports sent to FlightAware",desc:"faup978's summary reports per hour",fmt:nf,diff:"abs",series:pair(r=>r.fa_reports)}],
+    ["c-p4",{title:"Position messages decoded (dump978)",desc:"UAT position messages per hour, own and rebroadcast",fmt:nf,diff:"abs",series:pair(r=>r.rs_positions)}],
+    ["c-p5",{title:"UAT aircraft heard (dump978)",desc:"Aircraft sending their own UAT, per hour",fmt:nf,diff:"abs",series:pair(r=>r.rs_own)}],
+    ["c-p6",{title:"Ground station uplinks",desc:"Uplinks each site decoded per hour; the same towers, so these should track closely",fmt:nf,diff:"pct",series:pair(r=>r.up_messages)}]],
+ },
+};
+
+/* ---------- status chips ---------- */
+let CHIPKEY="";
+function chips(){
+  const el=$("chips"),cfg=CFG[BAND],lv=L(),d=D();
+  const st=(lv&&lv.status)||(d&&d.status)||{};
+  const ml=BAND==="1090"&&DATA&&DATA.mlat?DATA.mlat:null,mlast=ml&&ml.latest&&Date.now()/1000-ml.latest.t<2400?ml.latest:null;
+  const ab=BAND==="1090"&&LIVE&&LIVE.airspy?LIVE.airspy:null,stale=ab&&ab.age>180;
+  const dec=BAND==="1090"&&LIVE&&LIVE.decoder?LIVE.decoder:null,pdec=BAND==="1090"&&PEER?PEER.decoder:null;
+  const key=JSON.stringify([BAND,st[cfg.src],st.faup,DATA&&DATA.peer,PEER&&PEER.site,!!PEERERR,mlast&&mlast.peers,ml&&ml.error,ab&&ab.lost_buffers,stale,dec,pdec]);
+  if(key===CHIPKEY)return;CHIPKEY=key;el.textContent="";
+  const chip=(ok,text,tip)=>{const c=h("span","chip "+(ok?"ok":"down"),null,el);h("span","ic",ok?"✓":"✕",c);c.appendChild(document.createTextNode(text));if(tip)c.title=tip;return c;};
+  // which demodulator feeds readsb: airspy_adsb or stream1090 (nothing shown for others)
+  if(dec&&dec.name)chip(true,"Decoder: "+dec.name,"The program feeding readsb, as seen by fa-funnel. It records a switch as an event once the new decoder has run for a minute.");
+  else if(dec&&dec.ever)chip(false,"Decoder: none running");
+  chip(!!st[cfg.src],cfg.dec+(st[cfg.src]?" connected":" not connected"));
+  chip(!!st.faup,cfg.faup+(st.faup?" copy running":" copy not running"));
+  if(ml&&ml.error)chip(false,"MLAT sync: PiAware's log not readable");
+  else if(mlast)chip(mlast.peers>0,mlast.peers>0?"MLAT synced with "+nf(mlast.peers)+" receivers":"MLAT not synchronized");
+  if(ab)chip(!stale&&ab.lost_buffers===0,stale?"airspy_adsb stats not updating":"Airspy lost buffers: "+nf(ab.lost_buffers),
+    "From airspy_adsb's stats file, updated about once a minute. Lost buffers mean the USB link or the CPU fell behind the Airspy, and samples were dropped.");
+  if(DATA&&DATA.peer){if(PEER&&!PEERERR)chip(true,PEER.site+" reachable"+(pdec?" · decoder "+pdec:"")+(PEER.version===DATA.version?"":PEER.version?" · runs fa-funnel "+PEER.version:" · runs an older fa-funnel"));else if(PEERERR)chip(false,"comparison site unreachable");}
+}
+
+/* ---------- right now ---------- */
+function renderLive(){
+  const lv=L(),cfg=CFG[BAND],el=$("live"),tb=$("feed");
+  el.textContent="";tb.textContent="";
+  if(!lv)return;
+  const later=[];
+  for(const c of cfg.live){
+    const card=h("div","lcard",null,el);card.style.setProperty("--acc","var("+c.color+")");
+    h("div","label",c.label,card);h("div","value",c.fmt(c.val?c.val(lv.rates):lv.rates[c.k]),card);
+    later.push([h("div",null,null,card),lv.history.map(b=>c.val?c.val(b):b[c.k]),c.color]);
+    h("div","note2",c.note,card).style.margin="4px 0 0";
+  }
+  for(const [box,v,col] of later)sparkline(box,v,col,box.clientWidth);
+  const hr=h("tr",null,null,h("thead",null,null,tb));
+  for(const t of ["Time (UTC)","Hex","Callsign","Altitude","Speed","Data"])h("th",null,t,hr);
+  const body=h("tbody",null,null,tb);
+  if(!lv.feed.length){const tr=h("tr",null,null,body);const td=h("td",null,BAND==="978"?"Waiting for next report…":"Waiting for the first report…",tr);td.colSpan=6;return;}
+  const fresh=seenFeed.size>0;
+  for(const f of lv.feed){
+    const key=f.hex+"@"+f.t,tr=h("tr",fresh&&!seenFeed.has(key)?"fresh":null,null,body);seenFeed.add(key);
+    h("td",null,hms(f.t),tr).dataset.v=String(f.t);h("td","mono",f.hex,tr);h("td","mono",f.ident||"–",tr);
+    const alt=f.alt==null?"–":(isFinite(+f.alt)?NF.format(+f.alt)+" ft":f.alt);
+    h("td",null,alt,tr).dataset.v=f.alt!=null&&isFinite(+f.alt)?String(+f.alt):f.alt==="ground"?"0":"";
+    h("td",null,f.gs==null||!isFinite(+f.gs)?"–":Math.round(+f.gs)+" kt",tr);
+    h("td",null,cfg.feedKind(f),tr);
+  }
+  if(seenFeed.size>2000)seenFeed.clear();
+  sortable(tb);
+}
+function renderStations(){
+  const wrap=$("stations-wrap");
+  if(BAND!=="978"){wrap.hidden=true;return;}
+  wrap.hidden=false;
+  const tb=$("stations");tb.textContent="";
+  const hr=h("tr",null,null,h("thead",null,null,tb));
+  for(const t of ["Ground station","Distance","Uplinks per minute","Signal","Needing correction","Last heard"])h("th",null,t,hr);
+  const body=h("tbody",null,null,tb),list=(STATIONS&&STATIONS.stations)||[];
+  if(!list.length){const td=h("td",null,STATIONS?"No ground station uplinks in the last 10 minutes.":"Loading…",h("tr",null,null,body));td.colSpan=6;return;}
+  for(const st of list){
+    const tr=h("tr",null,null,body);
+    h("td",null,st.name||"–",tr).dataset.v=String(list.indexOf(st)+1);   // numbered by distance; no positions shown
+    h("td",null,st.nm==null?"–":st.nm===0?"under 5 nm":"about "+st.nm+" nm",tr).dataset.v=st.nm==null?"":String(st.nm);
+    h("td",null,st.per_min_10.toFixed(1),tr);
+    h("td",null,st.rssi==null?"–":st.rssi.toFixed(1)+" dBFS",tr).dataset.v=st.rssi==null?"":String(st.rssi);
+    h("td",null,st.fec_pct.toFixed(0)+"%",tr);
+    h("td",null,st.last<2?"just now":Math.round(st.last)+" s ago",tr).dataset.v=String(-st.last);
+  }
+  sortable(tb);mdButton("stations",()=>"Ground stations heard (last 10 minutes) · "+D().site);
+}
+
+/* ---------- today ---------- */
+function renderFunnel(t){
+  const el=$("funnel");el.textContent="";
+  h("h3",null,"Where today's traffic goes",el);
+  h("div","desc","Each row compares like with like. Bars are sized against the first step in their row.",el);
+  CFG[BAND].funnel(el,t);
+}
+function renderTiles(t,lastRows){
+  const el=$("tiles");el.textContent="";const vs=D().vs_yesterday,later=[];
+  for(const c of CFG[BAND].tiles){
+    const tile=h("div","tile",null,el);tile.style.setProperty("--acc","var("+c.color+")");
+    h("div","label",c.label,tile);h("div","value",c.fmt(c.v(t)),tile);
+    const d=h("div","delta",null,tile);
+    if(vs){const a=c.v(vs.today),b=c.v(vs.yesterday);
+      // a restart or outage before this hour leaves one side short, so the change would mislead
+      if(vs.yesterday.partial||vs.today.partial)h("span","when",vs.yesterday.partial?"yesterday was partial by this hour, so no comparison":"today is partial, so no comparison",d);
+      else if(c.pts&&c.n&&Math.min(c.n(vs.today)||0,c.n(vs.yesterday)||0)<20)h("span","when","too few to compare yet",d);
+      else if(a!=null&&b!=null&&!c.pts&&Math.max(a,b)<20){   // a few aircraft: a percentage would exaggerate
+        if(a===b)h("span","when","= same as yesterday",d);
+        else{d.appendChild(document.createTextNode((a>b?"▲ ":"▼ ")+nf(Math.abs(a-b))));h("span","when"," vs yesterday",d);}}
+      else if(a!=null&&b!=null&&(c.pts||b>0)){const diff=c.pts?a-b:100*(a-b)/b;const arrow=Math.abs(diff)<0.05?"= ":diff>0?"▲ ":"▼ ";
+        d.appendChild(document.createTextNode(arrow+Math.abs(diff).toFixed(1)+(c.pts?" pts":"%")));h("span","when"," vs yesterday",d);}
+      else h("span","when","no comparison yet",d);}
+    else h("span","when","vs yesterday: after a full day",d);
+    later.push([h("div",null,null,tile),lastRows.map(r=>r?c.v(r):null),c.color]);
+    h("div","note",c.note(t),tile);
+  }
+  for(const [box,v,col] of later)sparkline(box,v,col,box.clientWidth);
+  $("today-note").textContent="FlightAware's daily stats use UTC days, so these line up with its stats page. "+
+    (vs?"Changes compare with yesterday up to the same hour ("+two(utc(vs.at).getUTCHours())+":00 UTC)"+(vs.today.partial||vs.yesterday.partial?"; one of the two days is partial.":"."):"Changes against yesterday appear once fa-funnel has run for a full day.")+
+    " The small lines show the last 24 hours.";
+}
+
+/* ---------- tables ---------- */
+function table(el,first,cols,rows,label,empty,rowCls,opts){
+  el.textContent="";
+  const hr=h("tr",null,null,h("thead",null,null,el));h("th",null,first,hr);for(const c of cols)h("th",c[1],c[0],hr);
+  const tb=h("tbody",null,null,el);
+  if(!rows.length){const tr=h("tr",null,null,tb);const td=h("td",null,empty||"No data yet",tr);td.colSpan=cols.length+1;return;}
+  rows.forEach((r,idx)=>{const live=r.live===true,tr=h("tr",rowCls?rowCls(r):r.partial&&!live?"partial":null,null,tb);
+    if(live||r.total)tr.classList.add("pin");
+    const lc=h("td",null,label(r)+(r.partial&&!live?" (partial)":""),tr);lc.dataset.v=String(rows.length-idx);
+    for(const c of cols)h("td",c[3]||null,c[2](r),tr);});
+  sortable(el,opts);
+}
+/* ---------- sortable tables ----------
+   Click a heading to sort by it (numbers high first, text A to Z), again to reverse,
+   a third time for the normal order. The day, hour and notes tables start sorted most recent
+   first, and a click on that column flips them. Rows marked "pin" (Today, All) stay put,
+   and every other visible row is shaded.
+   The choice is kept per table and band, so the minute-by-minute refresh keeps it. */
+const SORTS={};
+function sortVal(td){
+  if(!td)return null;
+  if(td.dataset.v!==undefined)return td.dataset.v===""?null:+td.dataset.v;
+  const t=td.textContent.trim();
+  if(t===""||t==="–")return null;
+  const m=t.replace(/,/g,"").replace(/−/g,"-").match(/^([+-]?\d*\.?\d+)\s*(%|[a-zA-Z]{1,4})?$/);
+  return m?+m[1]:t.toLowerCase();
+}
+function sortable(el,opts){
+  opts=opts||{};
+  const thead=el.tHead,body=el.tBodies[0];if(!thead||!body)return;
+  const key=el.id+":"+BAND,ths=[...thead.rows[thead.rows.length-1].cells];
+  const data=[...body.rows].filter(r=>r.cells.length===ths.length);
+  if(data.length<2&&!opts.limit)return;
+  const first=data.findIndex(r=>!r.classList.contains("pin"));
+  const top=first<0?data:data.slice(0,first),rest=first<0?[]:data.slice(first);
+  let last=rest.length;while(last>0&&rest[last-1].classList.contains("pin"))last--;
+  const mid=rest.slice(0,last),bottom=rest.slice(last);
+  // a table may start sorted (opts.def: {label, dir}); a third click comes back to that
+  const di=opts.def?ths.findIndex(th=>th.textContent===opts.def.label):-1,def=di>=0?{col:di,dir:opts.def.dir||1}:null;
+  function apply(){
+    const st=SORTS[key]&&SORTS[key].col<ths.length?SORTS[key]:def;let rows=mid,asc=false;
+    if(st){
+      const vals=new Map(mid.map(r=>[r,sortVal(r.cells[st.col])]));
+      const numeric=[...vals.values()].every(v=>v==null||typeof v==="number");
+      asc=numeric?st.dir===2:st.dir===1;
+      rows=mid.slice().sort((a,b)=>{const x=vals.get(a),y=vals.get(b);if(x==null||y==null)return x==null&&y==null?0:x==null?1:-1;
+        const c=numeric?x-y:String(x).localeCompare(String(y),undefined,{numeric:true});return asc?c:-c;});
+    }
+    let n=0;
+    for(const r of [...top,...rows,...bottom]){body.appendChild(r);if(opts.limit)r.hidden=!r.classList.contains("pin")&&n++>=opts.limit;}
+    let k=0;for(const r of [...top,...rows,...bottom])if(!r.hidden)r.classList.toggle("alt",k++%2===1);   // every other row shaded
+    ths.forEach((th,i)=>{const on=st&&st.col===i;th.setAttribute("aria-sort",on?(asc?"ascending":"descending"):"none");
+      const a=th.querySelector(".arr");if(a)a.textContent=on?"\u00a0"+(asc?"▲":"▼"):"";});   // no-break space: the arrow wraps with the last word
+  }
+  if(data.length>=2)ths.forEach((th,i)=>{
+    const label=th.textContent;th.textContent="";
+    const b=h("button","sorter",null,th);b.type="button";h("span","lbl",label,b);h("span","arr","",b);
+    b.title="Sort by "+label;
+    b.addEventListener("click",()=>{const st=SORTS[key]||def;
+      if(st&&st.col===i){if(st.dir===1)SORTS[key]={col:i,dir:2};else delete SORTS[key];}else SORTS[key]={col:i,dir:1};apply();});
+  });
+  apply();
+}
+function diffPct(a,b){if(!(b>0))return "–";const x=100*(a-b)/b;return Math.abs(x)<0.05?"0.0%":(x>=0?"+":"−")+Math.abs(x).toFixed(1)+"%";}
+function renderPeerDaily(){
+  const wrap=$("peer-daily-wrap"),d=D(),p=PD();
+  if(!p){wrap.hidden=true;return;}
+  wrap.hidden=false;
+  const A=d.site,B=p.site;
+  $("peer-daily-title").textContent=A+" compared with "+B+(BAND==="978"?" (978 MHz)":"");
+  const cell=v=>v==null?"–":nf(v);
+  const pair=(name,f,diff,text)=>({name:name,cols:[[A,"t-site",q=>text?(f(q.a)||"–"):cell(f(q.a))],[B,"t-peer",q=>text?(f(q.b)||"–"):cell(f(q.b))]].concat(diff?[["Diff","",q=>q.partial||f(q.a)==null||f(q.b)==null?"–":diffPct(f(q.a),f(q.b))]]:[])});
+  const groups=CFG[BAND].peerGroups(pair);
+  const pb=new Map(p.daily.map(r=>[r.start_epoch,r]));
+  const rows=[{a:d.today,b:p.today,live:true,partial:!!(d.today_partial||p.today_partial)}];
+  for(const r of d.daily.slice().reverse()){const q=pb.get(r.start_epoch);if(q)rows.push({a:r,b:q,partial:r.partial||q.partial,start:r.start_epoch});}
+  const el=$("peer-daily");el.textContent="";
+  const th=h("thead",null,null,el),g=h("tr",null,null,th),hr=h("tr",null,null,th);
+  h("th",null,"",g);h("th",null,"Day (UTC)",hr);
+  for(const gr of groups){const c=h("th","grp",gr.name,g);c.colSpan=gr.cols.length;for(const col of gr.cols)h("th",col[1],col[0],hr);}
+  const tb=h("tbody",null,null,el);
+  rows.forEach((q,idx)=>{const tr=h("tr",q.partial?"partial":null,null,tb);if(q.live)tr.classList.add("pin");
+    const lc=h("td",null,q.live?(q.partial?"Today (so far, partial)":"Today (so far)"):dayLabel(q.start)+(q.partial?" (partial)":""),tr);lc.dataset.v=String(rows.length-idx);
+    for(const gr of groups)gr.cols.forEach((col,i)=>{h("td",i===0?"gstart":null,col[2](q),tr);});});
+  sortable(el,{def:{label:"Day (UTC)",dir:1}});
+}
+
+/* ---------- compare periods ---------- */
+// Days are picked as Baseline or Test. With a comparison site, each measure's gap between the
+// sites in the test days is set against the same gap in the baseline days, so traffic and the
+// small standing differences between the boxes drop out. Without one it is a plain change per day.
+let CMP={};
+try{CMP=JSON.parse(localStorage.getItem("fa-funnel-compare")||"{}")||{};}catch(e){CMP={};}
+function saveCmp(){try{localStorage.setItem("fa-funnel-compare",JSON.stringify(CMP));}catch(e){}}
+function decShort(d){return d?d.split(", ").map(x=>x==="airspy_adsb"?"airspy":x).join("+"):"";}
+function signedPct(x){return x==null||!isFinite(x)?"–":Math.abs(x)<0.05?"0.0%":(x>=0?"+":"−")+Math.abs(x).toFixed(1)+"%";}
+function cmpDays(){
+  const d=D(),p=PD(),pb=p?new Map(p.daily.map(r=>[r.start_epoch,r])):null;
+  return d.daily.filter(r=>!r.partial&&(!pb||(pb.get(r.start_epoch)&&!pb.get(r.start_epoch).partial)))
+    .map(r=>({t:r.start_epoch,a:r,b:pb?pb.get(r.start_epoch):null})).reverse().slice(0,31);
+}
+function cmpByDecoder(days,peer){
+  const plain=x=>x&&x.indexOf(",")<0;               // a day that ran one decoder all day
+  const ok=days.filter(x=>plain(x.a.decoder)&&(!peer||plain(x.b.decoder)));
+  if(peer)return {base:ok.filter(x=>x.a.decoder===x.b.decoder).map(x=>x.t),test:ok.filter(x=>x.a.decoder!==x.b.decoder).map(x=>x.t)};
+  const n={};for(const x of ok)n[x.a.decoder]=(n[x.a.decoder]||0)+1;
+  const most=Object.keys(n).sort((u,v)=>n[v]-n[u])[0];
+  return {base:ok.filter(x=>x.a.decoder===most).map(x=>x.t),test:ok.filter(x=>x.a.decoder!==most).map(x=>x.t)};
+}
+function cmpSummary(st){
+  const list=ts=>ts.slice().sort((a,b)=>a-b).map(t=>shortDay(t)).join(", ");
+  return "Baseline: "+(st.base.length?list(st.base):"none")+" · Test: "+(st.test.length?list(st.test):"none");
+}
+function renderCompare(){
+  const wrap=$("compare-wrap"),d=D(),p=PD(),cfg=CFG[BAND];
+  if(!cfg.compare||!d.daily){wrap.hidden=true;return;}
+  wrap.hidden=false;
+  const A=d.site,B=p?p.site:null,days=cmpDays(),byT=new Map(days.map(x=>[x.t,x]));
+  const st=CMP[BAND]||(CMP[BAND]={base:[],test:[]});
+  st.base=st.base.filter(t=>byT.has(t));st.test=st.test.filter(t=>byT.has(t)&&st.base.indexOf(t)<0);
+  $("compare-note").textContent=(p?"Pick baseline days, when both sites ran as usual, and test days, when one site ran something different. For each measure, "+A+"'s gap to "+B+" in the test days is set against the same gap in the baseline days, so traffic and the small standing differences between the two boxes drop out of the Effect column."
+    :"Pick baseline days and test days. Without a comparison site this is a plain before-and-after per day, so changes in traffic show up in it too.")
+    +" Click a day once for Baseline, again for Test, and again to leave it out. Only complete days are offered.";
+  const box=$("compare-days");box.textContent="";
+  const bar=h("div","cmpbar",null,box);
+  const auto=cmpByDecoder(days,!!p),canAuto=auto.base.length&&auto.test.length;
+  const btn=(label,fn,dis,tip)=>{const b=h("button","btn",label,bar);b.type="button";b.disabled=!!dis;if(tip)b.title=tip;
+    b.addEventListener("click",()=>{fn();saveCmp();renderCompare();});return b;};
+  if(BAND==="1090")btn("Pick by decoder",()=>{st.base=auto.base.slice();st.test=auto.test.slice();},!canAuto,
+    canAuto?(p?"Baseline: days both sites ran the same decoder · Test: days they differed":"Baseline: days on the usual decoder · Test: days on another")
+    :(p?"Needs complete days when both sites ran the same decoder and days when they differed; the decoder is recorded from fa-funnel 1.0.15"
+       :"Needs complete days on two different decoders; the decoder is recorded from fa-funnel 1.0.15"));
+  btn("Clear",()=>{st.base=[];st.test=[];},!st.base.length&&!st.test.length);
+  const chipsEl=h("div","daychips",null,box);
+  if(!days.length)h("span","note2",p?"No day yet that both sites recorded in full.":"No complete day recorded yet.",chipsEl);
+  for(const x of days){
+    const role=st.base.indexOf(x.t)>=0?"base":st.test.indexOf(x.t)>=0?"test":"";
+    const b=h("button","daychip"+(role?" "+role:""),null,chipsEl);b.type="button";
+    b.appendChild(document.createTextNode(dayLabel(x.t)));
+    if(role)h("span","tag",role==="base"?"Baseline":"Test",b);
+    const dec=decShort(x.a.decoder)+(p&&(x.a.decoder||x.b.decoder)?" / "+decShort(x.b.decoder):"");
+    if(x.a.decoder||(p&&x.b.decoder))h("small",null,dec,b);
+    b.setAttribute("aria-label",dayLabel(x.t)+(role?", "+(role==="base"?"baseline":"test"):", not picked"));
+    b.title=p?A+": "+(x.a.decoder||"decoder not recorded")+" · "+B+": "+(x.b.decoder||"decoder not recorded"):(x.a.decoder||"decoder not recorded");
+    b.addEventListener("click",()=>{
+      if(role==="")st.base.push(x.t);
+      else if(role==="base"){st.base=st.base.filter(t=>t!==x.t);st.test.push(x.t);}
+      else st.test=st.test.filter(t=>t!==x.t);
+      saveCmp();renderCompare();});
+  }
+  $("compare-pick").textContent=cmpSummary(st);
+  const el=$("compare");el.textContent="";$("compare-foot").textContent="";
+  if(!st.base.length||!st.test.length){const tr=h("tr",null,null,h("tbody",null,null,el));const c=h("td","empty","Pick at least one baseline day and one test day.",tr);return;}
+  // daily sums; null when a picked day lacks the measure on either side
+  const sum=(ts,side,f)=>{let s=0;for(const t of ts){const r=byT.get(t)[side];const v=r?f(r):null;if(v==null)return null;s+=v;}return s;};
+  // MLAT: average of the hourly figures over the picked days' hours (hours both sites have, with a comparison site)
+  const own=new Map(((DATA.mlat&&DATA.mlat.hourly)||[]).map(x=>[x.start_epoch,x]));
+  const peerM=p&&PEER.mlat&&PEER.mlat.hourly?new Map(PEER.mlat.hourly.map(x=>[x.start_epoch,x])):null;
+  const mavg=(ts,key)=>{let a=0,b=0,n=0;for(const t of ts)for(let k=0;k<d.day_len;k+=d.period){const x=own.get(t+k),y=peerM?peerM.get(t+k):null;
+      if(!x||x[key]==null||(p&&(!y||y[key]==null)))continue;a+=x[key];if(y)b+=y[key];n++;}return n?{a:a/n,b:p?b/n:null}:null;};
+  const nb=st.base.length,nt=st.test.length,missing=[false];
+  const thead=h("thead",null,null,el),hr=h("tr",null,null,thead);
+  const cols=p?["Measure","Baseline: "+A+" vs "+B,"Test: "+A+" vs "+B,"Effect",A+" per test day",B+" per test day"]
+    :["Measure","Baseline per day","Test per day","Change"];
+  cols.forEach((c,i)=>h("th",i===0?"left":i===3?"t-ratio":null,c,hr));
+  const tb=h("tbody",null,null,el);
+  let group=null;                              // a heading row goes in only once its group has a row
+  for(const m of cfg.compare){
+    if(m.length===1){group=m[0];continue;}
+    if(m[2]&&BAND!=="1090")continue;
+    let ba,bb,ta,tbv,isAvg=false;
+    if(m[2]){const x=mavg(st.base,m[2]),y=mavg(st.test,m[2]);if(!x||!y)continue;isAvg=true;
+      ba=x.a;bb=x.b;ta=y.a;tbv=y.b;}
+    else{ba=sum(st.base,"a",m[1]);ta=sum(st.test,"a",m[1]);if(p){bb=sum(st.base,"b",m[1]);tbv=sum(st.test,"b",m[1]);}}
+    if(group){const g=h("tr","grp",null,tb);const c=h("td","left",group,g);c.colSpan=cols.length;group=null;}
+    const tr=h("tr",null,null,tb);h("td","left",m[0],tr);
+    const fmtv=v=>v==null?"–":isAvg?v.toFixed(1):nf(Math.round(v));
+    if(p){
+      const gb=ba!=null&&bb>0?100*(ba/bb-1):null,gt=ta!=null&&tbv>0?100*(ta/tbv-1):null;
+      const eff=gb!=null&&gt!=null?100*((1+gt/100)/(1+gb/100)-1):null;
+      if(eff==null)missing[0]=true;
+      h("td",null,signedPct(gb),tr);h("td",null,signedPct(gt),tr);h("td","effect",signedPct(eff),tr);
+      h("td",null,ta==null?"–":fmtv(isAvg?ta:ta/nt),tr);h("td",null,tbv==null?"–":fmtv(isAvg?tbv:tbv/nt),tr);
+    }else{
+      const pb_=ba==null?null:isAvg?ba:ba/nb,pt=ta==null?null:isAvg?ta:ta/nt;
+      if(pb_==null||pt==null)missing[0]=true;
+      h("td",null,fmtv(pb_),tr);h("td",null,fmtv(pt),tr);h("td","effect",pb_>0&&pt!=null?signedPct(100*(pt/pb_-1)):"–",tr);
+    }
+  }
+  $("compare-foot").textContent=(p?"Effect = (1 + test gap) ÷ (1 + baseline gap) − 1: how much "+A+" moved against "+B+" between the two periods. ":"")
+    +"Sums cover whole UTC days; MLAT rows average the hourly readings."+(missing[0]?" A dash means the figure wasn't recorded on every picked day: counts by type start with fa-funnel 1.0.3, and the ADS-B and Other aircraft split with 1.0.15.":"");
+}
+
+/* ---------- copy a table as Markdown ---------- */
+function tableMarkdown(el,title){
+  const clean=t=>t.replace(/[\u00a0\s]+/g," ").replace(/\s*[▲▼]\s*$/,"").trim().replace(/\|/g,"\\|");
+  const heads=[...el.querySelectorAll("thead tr")];
+  let cols=[];
+  if(heads.length){
+    const leaf=[...heads[heads.length-1].cells].map(c=>clean(c.textContent));
+    if(heads.length>1){const grp=[];for(const c of heads[0].cells)for(let k=0;k<(c.colSpan||1);k++)grp.push(clean(c.textContent));
+      cols=leaf.map((l,i)=>grp[i]&&i>0?grp[i]+" · "+l:l);}
+    else cols=leaf;
+  }
+  const rows=[...el.querySelectorAll("tbody tr")].filter(r=>!r.hidden).map(r=>{
+    const cells=[...r.cells];
+    if(cells.length===1&&cols.length>1)return ["**"+clean(cells[0].textContent)+"**"].concat(cols.slice(1).map(()=>""));
+    return cells.map(c=>clean(c.textContent));});
+  if(!cols.length&&rows.length)cols=rows[0].map(()=>"");
+  const line=a=>"| "+a.join(" | ")+" |";
+  const out=["**"+title+"**",""];
+  out.push(line(cols),"|"+cols.map((c,i)=>i===0?" --- ":" ---: ").join("|")+"|");
+  for(const r of rows)out.push(line(r));
+  out.push("","_fa-funnel "+(DATA.version||"")+" · "+D().site+" · "+stamp(Date.now()/1000)+" UTC_");
+  return out.join("\n");
+}
+async function copyText(text){
+  if(navigator.clipboard&&window.isSecureContext){try{await navigator.clipboard.writeText(text);return true;}catch(e){}}
+  const ta=document.createElement("textarea");ta.value=text;ta.setAttribute("readonly","");ta.style.position="fixed";ta.style.top="0";ta.style.opacity="0";
+  document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand("copy");}catch(e){}ta.remove();return ok;
+}
+function mdButton(id,titleFn){
+  const el=$(id);if(!el)return;
+  const wrap=el.closest(".tablewrap")||el;
+  let bar=wrap.nextElementSibling;
+  if(!bar||!bar.classList.contains("mdbar")||bar.dataset.for!==id){bar=document.createElement("div");bar.className="mdbar";bar.dataset.for=id;wrap.after(bar);}
+  if(bar.classList.contains("open"))return;      // leave an open text box alone across refreshes
+  bar.textContent="";
+  const b=h("button","btn","Copy as Markdown",bar);b.type="button";b.title="Copies this table as a Markdown table, ready to paste into a forum post";
+  b.addEventListener("click",async()=>{
+    const text=tableMarkdown(el,titleFn());
+    if(await copyText(text)){b.textContent="Copied";setTimeout(()=>{b.textContent="Copy as Markdown";},2000);return;}
+    bar.textContent="";bar.classList.add("open");             // no clipboard here: show the text to copy by hand
+    const ta=h("textarea",null,null,bar);ta.value=text;ta.readOnly=true;ta.setAttribute("aria-label","Markdown for this table");ta.focus();ta.select();
+    const c=h("button","btn","Close",bar);c.type="button";c.addEventListener("click",()=>{bar.classList.remove("open");mdButton(id,titleFn);});
+  });
+}
+function mdButtons(){
+  const d=D(),site=d.site;
+  mdButton("daily",()=>"By day (UTC) · "+site);
+  mdButton("dftable",()=>"Messages by type today (UTC, so far) · "+site);
+  mdButton("peer-daily",()=>$("peer-daily-title").textContent);
+  mdButton("compare",()=>"Compare periods · "+cmpSummary(CMP[BAND]||{base:[],test:[]}));
+  mdButton("hourly",()=>"Hourly table · "+site+" · "+rangeLabel());
+  mdButton("notes",()=>"Notes and Eventlog · "+site);
+  mdButton("stations",()=>"Ground stations heard (last 10 minutes) · "+site);
+}
+
+/* ---------- heatmap ---------- */
+function renderHeat(into){
+  const card=into||$("heat");card.textContent="";
+  const heats=CFG[BAND].heats,metric=heats.find(x=>x.k===HEAT)||heats[0],DD=D();
+  h("h3",null,metric.label+" by hour of day (UTC)",card);
+  sharable(card,el=>renderHeat(el),()=>({when:"Last 7 days ("+dayLabel(DD.today.start_epoch-6*DD.day_len)+" – "+dayLabel(DD.today.start_epoch)+") · one cell per UTC hour, complete hours only",notes:[]}));
+  const seg=h("div","seg",null,card);seg.setAttribute("role","group");seg.setAttribute("aria-label","Heatmap measure");
+  for(const x of heats){const b=h("button",null,x.label,seg);b.type="button";b.setAttribute("aria-pressed",String(x===metric));b.addEventListener("click",()=>{HEAT=x.k;renderHeat();});}
+  const P=DD.period,DL=DD.day_len;
+  if(P!==3600){h("div","empty","The daily rhythm needs hourly periods.",card);return;}
+  const today=DD.today.start_epoch,days=[];for(let k=6;k>=0;k--)days.push(today-k*DL);
+  const by=new Map(DD.hourly.filter(r=>!r.partial).map(r=>[r.start_epoch,r]));
+  const cells=[];let lo=Infinity,hi=-Infinity;
+  days.forEach((d,ri)=>{for(let c=0;c<24;c++){const r=by.get(d+c*3600);const v=r?metric.v(r):null;cells.push({ri,c,t:d+c*3600,v});if(v!=null){lo=Math.min(lo,v);hi=Math.max(hi,v);}}});
+  if(hi===-Infinity){h("div","empty","No complete hours yet.",card);return;}
+  const bin=v=>hi===lo?4:1+Math.min(6,Math.floor(7*(v-lo)/(hi-lo+1e-9)));
+  const W=Math.max(360,card.clientWidth-32),Lw=96,cw=(W-Lw)/24,chh=24,gap=2,Ht=20+7*chh;
+  const svg=s("svg",{viewBox:"0 0 "+W+" "+Ht,width:W,height:Ht,tabindex:0,role:"img","aria-label":metric.label+" by hour for the last 7 days. Use the arrow keys to read each hour."},card);
+  clickToShare(card,svg);
+  for(let c=0;c<24;c+=3){const t=s("text",{x:Lw+c*cw+cw/2,y:12,"text-anchor":"middle","font-size":11,fill:"var(--ink2)"},svg);t.textContent=two(c);}
+  days.forEach((d,ri)=>{const t=s("text",{x:0,y:20+ri*chh+chh/2+4,"font-size":12,fill:"var(--ink2)"},svg);t.textContent=dayLabel(d);});
+  cells.forEach(cl=>s("rect",{x:Lw+cl.c*cw+gap/2,y:20+cl.ri*chh+gap/2,width:cw-gap,height:chh-gap,rx:3,fill:cl.v==null?"none":"var(--r"+bin(cl.v)+")",stroke:cl.v==null?"var(--grid)":"none","stroke-width":1},svg));
+  const ring=s("rect",{width:cw-gap,height:chh-gap,rx:3,fill:"none",stroke:"var(--ink)","stroke-width":2,visibility:"hidden"},svg);
+  s("rect",{x:Lw,y:20,width:24*cw,height:7*chh,fill:"transparent","pointer-events":"all"},svg);
+  const tip=h("div","tip",null,card);let cur=-1;
+  function show(i){if(i<0||i>=cells.length)return;cur=i;const cl=cells[i];
+    ring.setAttribute("x",Lw+cl.c*cw+gap/2);ring.setAttribute("y",20+cl.ri*chh+gap/2);ring.setAttribute("visibility","visible");
+    tip.textContent="";h("div","t",hourRange(cl.t,3600),tip);h("div","v",cl.v==null?"no complete data":metric.fmt(cl.v),tip);tip.style.display="block";
+    const sb=svg.getBoundingClientRect(),cb=card.getBoundingClientRect(),sc=sb.width/W;let left=sb.left-cb.left+(Lw+(cl.c+1)*cw)*sc+8;const tw=tip.offsetWidth;if(left+tw>cb.width-4)left=sb.left-cb.left+(Lw+cl.c*cw)*sc-tw-8;
+    tip.style.left=Math.max(4,left)+"px";tip.style.top=(sb.top-cb.top+(20+cl.ri*chh+chh)*sc+4)+"px";}
+  function hide(){cur=-1;ring.setAttribute("visibility","hidden");tip.style.display="none";}
+  svg.addEventListener("pointermove",e=>{const r=svg.getBoundingClientRect();const px=(e.clientX-r.left)*W/r.width,py=(e.clientY-r.top)*Ht/r.height;const c=Math.floor((px-Lw)/cw),ri=Math.floor((py-20)/chh);if(c<0||c>23||ri<0||ri>6){hide();return;}show(ri*24+c);});
+  svg.addEventListener("pointerleave",hide);svg.addEventListener("focus",()=>show(cur>=0?cur:cells.length-1));svg.addEventListener("blur",hide);
+  svg.addEventListener("keydown",e=>{const c=cur<0?cells.length-1:cur;const mv={ArrowLeft:-1,ArrowRight:1,ArrowUp:-24,ArrowDown:24}[e.key];if(mv){show(Math.max(0,Math.min(cells.length-1,c+mv)));e.preventDefault();}else if(e.key==="Escape")hide();});
+  const lg=h("div","hlegend",null,card);h("span",null,metric.pc?lo.toFixed(1)+"%":nf(Math.round(lo)),lg);
+  for(let b=1;b<=7;b++){const sw=h("span","sw",null,lg);sw.style.background="var(--r"+b+")";}
+  h("span",null,metric.pc?hi.toFixed(1)+"%":nf(Math.round(hi)),lg);
+}
+
+/* ---------- messages by type (1090) ---------- */
+const DFS=[["all","All types","every Mode S message"],[0,"DF0","short air-to-air (ACAS) reply"],[4,"DF4","altitude reply"],[5,"DF5","identity (squawk) reply"],
+  [11,"DF11","all-call reply"],[16,"DF16","long air-to-air (ACAS) reply"],[17,"DF17","ADS-B"],[18,"DF18","ADSB w/o transponder, TIS-B & ADS-R"],
+  [19,"DF19","military extended squitter"],[20,"DF20","Comm-B altitude reply"],[21,"DF21","Comm-B identity reply"],["other","Other","any other type"]];
+const DFKEYS=DFS.filter(d=>d[0]!=="all").map(d=>d[0]);
+function dfv(r,d,unv){
+  if(!r||r.rs_df0==null)return null;             // hour recorded before fa-funnel 1.0.3
+  if(d==="all"){let n=0;for(const k of DFKEYS)n+=r["rs_df"+(k==="other"?"_other":k)+(unv?"_unv":"")]||0;return n;}
+  const v=r["rs_df"+(d==="other"?"_other":d)+(unv?"_unv":"")];return v==null?null:v;
+}
+// From 1.0.15, as on FlightAware's stats page: an aircraft is ADS-B once a report carried its
+// position, and Other if none did. Rows recorded earlier only have the old split (any ADS-B data).
+function faAdsb(r){return r.fa_aircraft_pos!=null?r.fa_aircraft_pos:r.fa_adsb;}
+function faOther(r){return r.fa_aircraft_pos!=null?r.fa_aircraft-r.fa_aircraft_pos:r.fa_other;}
+function faNoPos(r){return r.fa_reports==null||r.fa_reports_pos==null?null:r.fa_reports-r.fa_reports_pos;}
+// verified: messages readsb tied to a confirmed aircraft (all minus unverified); null before 1.0.3
+function vmsg(r,d){if(d==null)d="all";const a=dfv(r,d,false),u=dfv(r,d,true);return a==null||u==null?null:a-u;}
+function dfInfo(){return DFS.find(d=>d[0]===DFSEL)||DFS[0];}
+function dfPicker(card){
+  const seg=h("div","seg dfseg",null,card);seg.setAttribute("role","group");seg.setAttribute("aria-label","Message type");
+  for(const d of DFS){const b=h("button",null,d[1],seg);b.type="button";b.title=d[2];b.setAttribute("aria-pressed",String(d[0]===DFSEL));
+    b.addEventListener("click",()=>{DFSEL=d[0];renderDf();const again=card.querySelector(".dfseg button[aria-pressed=true]");if(again)again.focus();});}
+}
+function renderDfTable(){
+  const wrap=$("df-wrap");
+  if(BAND!=="1090"){wrap.hidden=true;return;}
+  const t=D().today;wrap.hidden=false;
+  const p=PD(),pt=p&&p.today&&p.today.rs_df0!=null?p.today:null,A=D().site;
+  const note=$("df-note");note.textContent="Every Mode S message starts with its type, its downlink format (DF). Unverified messages couldn't be tied to a confirmed aircraft: replies from no aircraft heard recently, all-call replies that failed their checksum, or addresses heard only once. Nearly all are noise. Verified messages are the rest, and they are what to compare between sites or decoders: unverified counts swing with noise from day to day.";
+  if(D().today_df_partial)note.textContent+=" Counting by type started partway through today, when fa-funnel 1.0.3 was installed, so these cover less of the day than the other numbers.";
+  if(p&&!pt)note.textContent+=" "+p.site+" doesn't count messages by type yet (it needs fa-funnel 1.0.3).";
+  if(t.rs_df0==null){table($("dftable"),"Type",[],[],null,"No messages counted by type yet");return;}
+  const tot=dfv(t,"all",false),ptot=pt?dfv(pt,"all",false):null;
+  const rows=DFS.filter(d=>d[0]!=="all").map(d=>({d:d,n:dfv(t,d[0],false),u:dfv(t,d[0],true),pn:pt?dfv(pt,d[0],false):null,pu:pt?dfv(pt,d[0],true):null}))
+    .filter(r=>r.d[0]!=="other"||r.n>0||(r.pn||0)>0);
+  rows.push({d:DFS[0],n:tot,u:dfv(t,"all",true),pn:ptot,pu:pt?dfv(pt,"all",true):null,total:true});
+  const pc=(a,b)=>b>0?(100*a/b).toFixed(1)+"%":"–";
+  const cols=[["What it is","left",r=>r.d[2],"left nowrap"],["Messages","",r=>nf(r.n)],["Share","",r=>pc(r.n,tot)],["Unverified","",r=>nf(r.u)],["Unverified share","",r=>pc(r.u,r.n)],["Verified","",r=>nf(r.n-r.u)]];
+  // between sites, compare verified messages: unverified ones are mostly noise and swing on their own
+  if(pt)cols.push([p.site+" verified","",r=>r.pn==null?"–":nf(r.pn-r.pu)],[p.site+" unverified share","",r=>r.pn==null?"–":pc(r.pu,r.pn)],["Verified, "+A+" vs "+p.site,"",r=>r.pn==null?"–":diffPct(r.n-r.u,r.pn-r.pu)]);
+  table($("dftable"),"Type",cols,rows,r=>r.total?"All":r.d[1],null,r=>r.total?"total":null,{def:{label:"Share",dir:1}});
+}
+function renderDf(){
+  const c1=$("c-df"),c2=$("c-pdf");
+  if(BAND!=="1090"||!LASTBASE){c1.hidden=true;c2.hidden=true;return;}
+  const {xs,rows,base}=LASTBASE,d=dfInfo(),name=d[0]==="all"?"All messages":d[1]+" messages";
+  c1.hidden=false;
+  lineChart(c1,Object.assign({},base,{title:name+" per hour",desc:(d[0]==="all"?"Every Mode S message readsb passed on":d[1]+": "+d[2])+", and how many were not tied to a confirmed aircraft",fmt:nf,controls:dfPicker,
+    empty:"No complete hours with counts by type yet. They start with fa-funnel 1.0.3, after the next full UTC hour.",
+    series:[{name:"all",color:"--s1",values:rows.map(r=>dfv(r,d[0],false))},{name:"unverified",color:"--ink2",values:rows.map(r=>dfv(r,d[0],true))}]}));
+  const p=PD();
+  if(!DATA.peer||!p){c2.hidden=true;return;}
+  c2.hidden=false;
+  const pby=new Map(p.hourly.map(r=>[r.start_epoch,r])),prow=xs.map(x=>{const r=pby.get(x);return r&&!r.partial?r:null;}),A=D().site,B=p.site;
+  lineChart(c2,Object.assign({},base,{title:"Verified "+(d[0]==="all"?"messages":d[1]+" messages")+" per hour, both sites",desc:(d[0]==="all"?"Mode S messages":d[1]+": "+d[2]+", messages")+" each site's readsb tied to a confirmed aircraft; unverified noise left out",fmt:nf,controls:dfPicker,
+    empty:"No complete hours with counts by type on both sites yet (both need fa-funnel 1.0.3).",diff:{mode:"pct",label:A+" vs "+B},
+    series:[{name:A,color:"--site",values:rows.map(r=>vmsg(r,d[0]))},{name:B,color:"--peer",values:prow.map(r=>vmsg(r,d[0]))}]}));
+}
+
+/* ---------- larger image to share ---------- */
+const SHARE_W=1000;                       // chart width in the image, CSS pixels; drawn at 2x
+function stamp(ep){const a=utc(ep);return dayLabel(ep)+" "+two(a.getUTCHours())+":"+two(a.getUTCMinutes());}
+function rangeLabel(){const b=document.querySelector("#filters button[aria-pressed=true]");return "Last "+(b?b.textContent:RANGE+" hours");}
+function stepLabel(P){return P===3600?"UTC hour":P%60===0?(P/60)+" minutes":P+" seconds";}
+function spanText(xs,P){return xs.length?stamp(xs[0])+" – "+stamp(xs[xs.length-1]+P)+" UTC":"";}
+function sharable(card,redraw,info){
+  card._share={redraw:redraw,info:info};
+  if(card.classList.contains("export"))return;
+  const b=h("button","enlarge","⤢",card);b.type="button";b.title="Larger image to share";
+  b.setAttribute("aria-label","Open a larger image of this chart to share");b.addEventListener("click",()=>openShare(card,b));
+}
+function clickToShare(card,svg){
+  if(card.classList.contains("export"))return;
+  svg.classList.add("sharable");
+  let kind="mouse";               // a tap on a phone keeps showing the readout; a mouse click opens the image
+  svg.addEventListener("pointerdown",e=>{kind=e.pointerType;});
+  svg.addEventListener("click",()=>{if(kind!=="touch")openShare(card,svg);});
+  svg.addEventListener("keydown",e=>{if(e.key==="Enter"){openShare(card,svg);e.preventDefault();}});
+}
+let SHARE_RET=null,SHARE_URL=null;
+function closeShare(){
+  const dlg=$("share");if(dlg.hidden)return;dlg.hidden=true;document.body.style.overflow="";
+  if(SHARE_URL){URL.revokeObjectURL(SHARE_URL);SHARE_URL=null;}
+  if(SHARE_RET&&document.contains(SHARE_RET))SHARE_RET.focus();SHARE_RET=null;
+}
+async function openShare(card,from){
+  const dlg=$("share"),view=$("share-view");SHARE_RET=from||null;
+  view.textContent="";h("div","wait","Preparing the image…",view);
+  $("share-dl").hidden=true;$("share-copy").hidden=true;dlg.hidden=false;document.body.style.overflow="hidden";$("share-close").focus();
+  try{
+    const blob=await shareImage(card),url=URL.createObjectURL(blob);
+    if(SHARE_URL)URL.revokeObjectURL(SHARE_URL);SHARE_URL=url;
+    view.textContent="";const img=h("img",null,null,view);img.src=url;
+    const title=(card.querySelector("h3")||{}).textContent||"chart";img.alt=title+" (image to share)";
+    const dd=D(),slug=v=>String(v).toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");
+    const dl=$("share-dl");dl.href=url;dl.download=[slug(dd.site||"fa-funnel"),BAND,slug(title),new Date().toISOString().slice(0,10)].join("-")+".png";dl.hidden=false;
+    const cp=$("share-copy");
+    if(navigator.clipboard&&window.ClipboardItem&&window.isSecureContext){cp.hidden=false;cp.textContent="Copy image";
+      cp.onclick=async()=>{try{await navigator.clipboard.write([new ClipboardItem({"image/png":blob})]);cp.textContent="Copied";}catch(e){cp.textContent="Copy failed";}};}
+  }catch(e){view.textContent="";h("div","wait","This browser couldn't make the image ("+(e&&e.message||e)+").",view);}
+}
+// Draw the chart again at a fixed larger width, off screen, then paint title, legend,
+// chart and a footer onto a canvas in the page's current colours.
+async function shareImage(card){
+  const cs=getComputedStyle(document.documentElement),col=v=>cs.getPropertyValue(v).trim(),font=getComputedStyle(document.body).fontFamily;
+  const off=h("div","card export",null,document.body);
+  off.style.cssText="position:absolute;left:-20000px;top:0;width:"+(SHARE_W+32)+"px;box-sizing:border-box";
+  try{
+    card._share.redraw(off);
+    const info=card._share.info(),svg=off.querySelector("svg:not(.spark)");
+    if(!svg)throw new Error("nothing to draw yet");
+    const title=(off.querySelector("h3")||{}).textContent||"",desc=(off.querySelector(".desc")||{}).textContent||"";
+    const legend=[...off.querySelectorAll(".legend > span")].map(it=>{const k=it.querySelector(".key");return {name:it.textContent,color:k?k.style.background:""};});
+    const hl=off.querySelector(".hlegend"),heat=hl?{lo:hl.firstChild.textContent,hi:hl.lastChild.textContent,sw:[...hl.querySelectorAll(".sw")].map(x=>x.style.background)}:null;
+    // the svg as a standalone image: colours from the page's variables, the page's font
+    const cl=svg.cloneNode(true),res=v=>v.replace(/var\((--[\w-]+)\)/g,(m,n)=>col(n)||m);
+    for(const el of [cl,...cl.querySelectorAll("*")]){
+      for(const a of ["fill","stroke","stop-color","style"]){const v=el.getAttribute(a);if(v&&v.includes("var("))el.setAttribute(a,res(v));}
+      if(el.getAttribute("visibility")==="hidden"||el.getAttribute("fill")==="transparent")el.remove();
+    }
+    cl.setAttribute("xmlns","http://www.w3.org/2000/svg");cl.setAttribute("font-family",font);
+    const sw=+svg.getAttribute("width"),shh=+svg.getAttribute("height");
+    const pic=new Image();pic.decoding="sync";
+    await new Promise((ok,bad)=>{pic.onload=ok;pic.onerror=()=>bad(new Error("could not draw the chart"));pic.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(new XMLSerializer().serializeToString(cl));});
+    // layout, in CSS pixels
+    const S=2,pad=28,W=sw+2*pad,cx=document.createElement("canvas").getContext("2d");
+    const wrap=(text,f,maxW)=>{cx.font=f;const out=[];let line="";for(const w of String(text).split(/\s+/)){const t=line?line+" "+w:w;if(cx.measureText(t).width>maxW&&line){out.push(line);line=w;}else line=t;}if(line)out.push(line);return out;};
+    const fHead="13px "+font,fTitle="600 20px "+font,fSmall="13px "+font,fFoot="12px "+font;
+    const descL=desc?wrap(desc,fSmall,sw):[];
+    const noteL=[];for(const nt of info.notes.slice(0,8))noteL.push(...wrap("Note "+nt.n+" · "+stamp(nt.t)+" UTC · "+nt.text,fFoot,sw));
+    if(info.notes.length>8)noteL.push("…and "+(info.notes.length-8)+" more notes");
+    const made="fa-funnel "+(DATA.version||"")+" · made "+new Date().toISOString().slice(0,16).replace("T"," ")+" UTC";
+    const first=info.events?["Grey lines mark fa-funnel restarts and input outages"]:[];
+    const fWhen="500 14px "+font,whenL=info.when?wrap(info.when,fWhen,sw):[];
+    const foot=[made];
+    let H=pad+18+28+whenL.length*21+descL.length*18+(legend.length?24:4)+shh+(heat?30:0)+16+1+12+(first.length+noteL.length+foot.length)*17+pad-6;
+    const cv=document.createElement("canvas");cv.width=Math.round(W*S);cv.height=Math.round(H*S);
+    const g=cv.getContext("2d");g.scale(S,S);g.fillStyle=col("--surface")||"#fff";g.fillRect(0,0,W,H);g.textBaseline="alphabetic";
+    let y=pad+12;
+    g.font=fHead;g.fillStyle=col("--ink2");g.fillText($("title").textContent,pad,y);y+=28;
+    g.font=fTitle;g.fillStyle=col("--ink");g.fillText(title,pad,y);y+=6;
+    g.font=fWhen;for(const l of whenL){y+=21;g.fillText(l,pad,y);}
+    g.font=fSmall;g.fillStyle=col("--ink2");for(const l of descL){y+=18;g.fillText(l,pad,y);}
+    if(legend.length){y+=22;let x=pad;g.font=fSmall;for(const it of legend){g.fillStyle=res(it.color);g.fillRect(x,y-5,14,2.5);x+=20;g.fillStyle=col("--ink2");g.fillText(it.name,x,y);x+=g.measureText(it.name).width+18;}y+=4;}
+    else y+=4;
+    y+=8;g.drawImage(pic,pad,y,sw,shh);y+=shh;
+    if(heat){y+=22;let x=pad;g.font=fFoot;g.fillStyle=col("--ink2");g.fillText(heat.lo,x,y);x+=g.measureText(heat.lo).width+8;
+      for(const c of heat.sw){g.fillStyle=res(c);g.fillRect(x,y-10,22,10);x+=26;}g.fillStyle=col("--ink2");g.fillText(heat.hi,x+2,y);y+=8;}
+    y+=16;g.fillStyle=col("--grid");g.fillRect(pad,y,sw,1);y+=12;
+    g.font=fFoot;g.fillStyle=col("--ink2");for(const l of [...first,...noteL,...foot]){y+=13;g.fillText(l,pad,y);y+=4;}
+    return await new Promise((ok,bad)=>cv.toBlob(b=>b?ok(b):bad(new Error("could not save the image")),"image/png"));
+  }finally{off.remove();}
+}
+$("share-close").addEventListener("click",closeShare);
+$("share").addEventListener("click",e=>{if(e.target===$("share"))closeShare();});
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("share").hidden)closeShare();
+  if(e.key==="Tab"&&!$("share").hidden){const f=[...$("share").querySelectorAll("button:not([hidden]),a[href]:not([hidden])")];if(!f.length)return;
+    const i=f.indexOf(document.activeElement);if(e.shiftKey&&i<=0){f[f.length-1].focus();e.preventDefault();}else if(!e.shiftKey&&i===f.length-1){f[0].focus();e.preventDefault();}}});
+
+/* ---------- main render ---------- */
+function notesWithNumbers(){
+  let n=0;return (DATA.notes||[]).map(x=>Object.assign({},x,x.kind==="note"?{n:++n}:{})).filter(x=>!x.band||x.band==="all"||x.band===BAND);
+}
+function renderBand(){
+  const active=uatActive();
+  if(!active&&BAND==="978")BAND="1090";
+  $("band").hidden=!active;
+  for(const b of document.querySelectorAll("#band button"))b.setAttribute("aria-pressed",String(b.dataset.b===BAND));
+}
+function render(){
+  if(!DATA)return;
+  renderBand();
+  const cfg=CFG[BAND],DD=D(),P=DD.period,t=DD.today;t.live=true;
+  const heading=DD.site+" · "+cfg.title;document.title=heading;$("title").textContent=heading;
+  $("sub").textContent="What "+cfg.dec+" decodes, next to what PiAware reports to FlightAware. Hours and days are UTC. ";
+  if(DATA.version)h("span","ver","fa-funnel "+DATA.version,$("sub"));
+  chips();
+  const by=new Map(DD.hourly.map(r=>[r.start_epoch,r]));
+  const end=DD.current_hour.start_epoch-P;
+  const last24=[];for(let k=23;k>=0;k--){const r=by.get(end-k*P);last24.push(r&&!r.partial?r:null);}
+  renderFunnel(t);renderTiles(t,last24);
+  table($("daily"),"Day (UTC)",cfg.cols,[t].concat(DD.daily.slice().reverse()),r=>r===t?(DD.today_partial?"Today (so far, partial)":"Today (so far)"):dayLabel(r.start_epoch),null,null,{def:{label:"Day (UTC)",dir:1}});
+  MLATBY=new Map(((DATA.mlat&&DATA.mlat.hourly)||[]).map(x=>[x.start_epoch,x]));
+  renderPeerDaily();renderCompare();renderHeat();renderDfTable();
+
+  const xs=[];for(let k=RANGE-1;k>=0;k--)xs.push(end-k*P);
+  const rows=xs.map(x=>{const r=by.get(x);return r&&!r.partial?r:null;});
+  const val=f=>rows.map(r=>r==null?null:f(r));
+  const notes=notesWithNumbers();
+  const base={xs:xs,period:P,notes:notes};
+  for(const [id,c] of cfg.charts(val))lineChart($(id),Object.assign({},base,c));
+  renderMlat(xs,rows,base);
+  renderPeerCharts(xs,rows,base);
+  LASTBASE={xs:xs,rows:rows,base:base};renderDf();
+
+  const hall=xs.map(x=>by.get(x)).filter(Boolean).reverse();
+  $("hourly-wrap").classList.toggle("scroll",ALLHOURS&&hall.length>24);
+  const hm=$("hourly-more");hm.textContent="";
+  if(hall.length>24){const b=h("button",null,ALLHOURS?"Show the latest 24 hours":"Show all "+nf(hall.length)+" hours in this range",hm);b.type="button";
+    b.addEventListener("click",()=>{ALLHOURS=!ALLHOURS;render();if(!ALLHOURS)$("hourly-wrap").scrollIntoView({block:"nearest"});});}
+  table($("hourly"),"Hour (UTC)",cfg.cols,hall,r=>shortDay(r.start_epoch)+", "+two(utc(r.start_epoch).getUTCHours())+":"+two(utc(r.start_epoch).getUTCMinutes()),null,null,{limit:ALLHOURS?0:24,def:{label:"Hour (UTC)",dir:1}});
+  const inRange=notes.filter(x=>x.t>=xs[0]).reverse(),shown=ALLNOTES?inRange:inRange.slice(0,10);
+  table($("notes"),"Time (UTC)",[["#","",x=>x.n?String(x.n):""],["Kind","left",x=>x.kind==="note"?"Note":x.kind==="routine"?"Routine":"Event","left"],["What happened","left",x=>x.text,"left"]],
+    shown,x=>dayLabel(x.t)+" · "+hms(x.t).slice(0,5),"No notes or events in this range",x=>x.kind==="routine"?"muted":null,{def:{label:"Time (UTC)",dir:1}});
+  const more=$("notes-more");more.textContent="";
+  if(inRange.length>10){const b=h("button",null,ALLNOTES?"Show the latest 10":"Show all "+nf(inRange.length),more);b.type="button";b.addEventListener("click",()=>{ALLNOTES=!ALLNOTES;render();});}
+  const st=$("status");st.textContent=(DATA.version?"fa-funnel "+DATA.version+" · ":"")+"Updated "+utc(DATA.generated).toISOString().slice(11,19)+" UTC · download ";
+  const l1=h("a",null,cfg.csv+"hourly.csv",st);l1.href=cfg.csv+"hourly.csv";st.appendChild(document.createTextNode(", "));
+  const l2=h("a",null,cfg.csv+"daily.csv",st);l2.href=cfg.csv+"daily.csv";
+  mdButtons();
+}
+function renderMlat(xs,rows,base){
+  const sec=$("mlat-section"),ml=DATA.mlat;
+  if(BAND!=="1090"||!ml){sec.hidden=true;return;}
+  sec.hidden=false;
+  $("mlat-note").textContent="Every 15 minutes PiAware logs how many nearby receivers its MLAT client is synchronized with; fa-funnel reads that from PiAware's log and averages it per hour. "+
+    "The count swings with traffic, because receivers can only synchronize on aircraft they hear in common, and with how FlightAware's servers group receivers. FlightAware describes it as a maximum, not a total.";
+  const P=base.period,A=DATA.site;
+  if(ml.error&&!ml.hourly.length){for(const id of ["c-mlat","c-mlat-scatter","c-mlat-pos","c-mlat-modes"]){const c=$(id);c.textContent="";h("h3",null,{"c-mlat":"Nearby receivers in MLAT sync","c-mlat-scatter":"MLAT sync against traffic","c-mlat-pos":"MLAT positions per minute","c-mlat-modes":"Mode S aircraft used for MLAT"}[id],c);h("div","empty",ml.error+".",c);}return;}
+  const own=xs.map(x=>MLATBY.get(x)||null);
+  const peerMl=PEER&&PEER.mlat&&PEER.mlat.hourly&&PEER.mlat.hourly.length?new Map(PEER.mlat.hourly.map(x=>[x.start_epoch,x])):null;
+  const series=peerMl?[{name:A,color:"--site",values:own.map(x=>x?x.avg:null)},{name:PEER.site,color:"--peer",values:xs.map(x=>{const q=peerMl.get(x);return q?q.avg:null;})}]
+    :[{name:"in sync",color:"--mlat",values:own.map(x=>x?x.avg:null)}];
+  lineChart($("c-mlat"),Object.assign({},base,{title:"Nearby receivers in MLAT sync",
+    desc:peerMl?"Hourly average from each site's PiAware log; "+A+" is violet, "+PEER.site+" is yellow":"Hourly average of PiAware's 15-minute readings",fmt:v=>nf(Math.round(v)),series:series,
+    empty:ml.reading?"No MLAT lines in PiAware's log for this range yet.":"Not reading PiAware's log yet.",
+    extra:i=>{const x=own[i];if(!x)return null;return (peerMl?A+": ":"")+"range "+nf(x.min)+"–"+nf(x.max)+" over "+x.n+" readings"+(x.positions_per_min!=null?" · "+x.positions_per_min.toFixed(1)+" MLAT positions/min":"");}}));
+  for(const [id,key,title,descr,fmt,diff] of [
+      ["c-mlat-pos","positions_per_min","MLAT positions per minute","Hourly average of PiAware's MLAT positions per minute",v=>v.toFixed(1),"pct"],
+      ["c-mlat-modes","modes_used","Mode S aircraft used for MLAT","Hourly average of the Mode S aircraft PiAware's MLAT client is using",v=>v.toFixed(1),"abs"]]){
+    const mine=own.map(x=>x&&x[key]!=null?x[key]:null);
+    const series=peerMl?[{name:A,color:"--site",values:mine},{name:PEER.site,color:"--peer",values:xs.map(x=>{const q=peerMl.get(x);return q&&q[key]!=null?q[key]:null;})}]
+      :[{name:A,color:"--mlat",values:mine}];
+    lineChart($(id),Object.assign({},base,{title:title,desc:descr+(peerMl?"; "+A+" is violet, "+PEER.site+" is yellow":""),fmt:fmt,series:series},
+      peerMl?{diff:{mode:diff,label:A+" vs "+PEER.site}}:{},{empty:"No readings with this figure in this range yet."}));}
+  const pts=[];
+  xs.forEach((x,i)=>{const r=rows[i],q=own[i];if(r&&q)pts.push({x:r.rs_aircraft,y:q.avg,label:hourRange(x,P)});});
+  const r=pearson(pts),hg=hinge(pts);
+  let desc="Each dot is one complete hour: aircraft heard by readsb against the average number of receivers in sync.",fitLine=null;
+  if(hg){const lvl=hg.a+hg.b*hg.k,xmin=Math.min(...pts.map(p=>p.x)),xmax=Math.max(...pts.map(p=>p.x));
+    desc+=" Over these "+pts.length+" hours, sync rises with traffic up to about "+nf(roundTo(hg.k,hg.k>=200?50:10))+" aircraft an hour, then levels off near "+nf(roundTo(lvl,10))+" receivers (dashed line), however busy it gets.";
+    fitLine=[[xmin,hg.a+hg.b*xmin],[hg.k,lvl],[xmax,lvl]];}
+  else if(r!=null)desc+=" Over these "+pts.length+" hours, "+(r>0.3?"sync rises with traffic":r<-0.3?"sync falls as traffic rises":"sync doesn't follow traffic")+" (r = "+r.toFixed(2)+").";
+  scatterChart($("c-mlat-scatter"),{title:"MLAT sync against traffic",desc:desc,points:pts,fit:fitLine,when:rangeLabel()+" · one dot per complete UTC hour · "+spanText(xs,base.period),color:"--mlat",xlab:"Aircraft heard by readsb in the hour",
+    fmtX:v=>nf(v)+" aircraft heard",fmtY:v=>nf(Math.round(v))+" receivers in sync (average)",empty:"Needs at least three complete hours with both readings."});
+}
+function renderPeerCharts(xs,rows,base){
+  const sec=$("peer-section");
+  if(!DATA.peer){sec.hidden=true;return;}
+  sec.hidden=false;
+  const p=PD(),ids=["c-p1","c-p2","c-p3","c-p4","c-p5","c-p6","c-p7","c-p8","c-p9"];
+  const used=new Set(CFG[BAND].peerCharts(()=>[]).map(c=>c[0]));     // 978 has fewer charts
+  for(const id of ids)$(id).hidden=!used.has(id);
+  if(!p){$("peer-title").textContent="Comparison site";
+    $("peer-note").textContent=PEERERR?"Could not load "+DATA.peer+"/data.json ("+PEERERR+"). Check that fa-funnel runs there and is reachable from this browser."
+      :PEER?PEER.site+" has no 978 MHz data to compare.":"Loading "+DATA.peer+"…";
+    for(const id of ids)$(id).textContent="";return;}
+  const A=D().site,B=p.site;
+  $("peer-title").textContent=A+" compared with "+B+(BAND==="978"?" (978 MHz)":"");
+  $("peer-note").textContent="Same hours on both sites. "+A+" is violet, "+B+" is yellow.";
+  const pby=new Map(p.hourly.map(r=>[r.start_epoch,r]));
+  const prow=xs.map(x=>{const r=pby.get(x);return r&&!r.partial?r:null;});
+  const pair=f=>[{name:A,color:"--site",values:rows.map(r=>r==null?null:f(r))},{name:B,color:"--peer",values:prow.map(r=>r==null?null:f(r))}];
+  for(const [id,c] of CFG[BAND].peerCharts(pair))lineChart($(id),Object.assign({},base,c,c.diff?{diff:{mode:c.diff,label:A+" vs "+B}}:{}));
+}
+
+/* ---------- loading ---------- */
+for(const b of document.querySelectorAll("#filters button")){
+  b.setAttribute("aria-pressed",String(+b.dataset.h===RANGE));
+  b.addEventListener("click",()=>{RANGE=+b.dataset.h;for(const o of document.querySelectorAll("#filters button"))o.setAttribute("aria-pressed",String(o===b));render();});
+}
+for(const b of document.querySelectorAll("#band button")){
+  b.addEventListener("click",()=>{
+    if(BAND===b.dataset.b)return;
+    BAND=b.dataset.b;
+    try{history.replaceState(null,"",BAND==="978"?"#978":location.pathname+location.search);}catch(e){}
+    seenFeed.clear();CHIPKEY="";
+    render();renderLive();renderStations();
+    if(BAND==="978")loadStations();
+  });
+}
+async function getJSON(url){const r=await fetch(url,{cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json();}
+async function loadData(){
+  try{DATA=await getJSON("data.json");}
+  catch(e){$("status").textContent="Update failed ("+e.message+"); showing the last data received.";return;}
+  if(DATA.peer){try{PEER=await getJSON(DATA.peer+"/data.json");PEERERR=null;}catch(e){PEERERR=e.message||"network error";}}
+  else{PEER=null;PEERERR=null;}
+  render();renderStations();
+}
+async function loadStations(){if(BAND!=="978")return;try{STATIONS=await getJSON("stations.json");}catch(e){}renderStations();}
+async function loadLive(){try{LIVE=await getJSON("live.json");renderLive();chips();}catch(e){}loadStations();}
+let rt=null;window.addEventListener("resize",()=>{clearTimeout(rt);rt=setTimeout(()=>{render();renderLive();},200);});
+loadData().then(loadLive);setInterval(loadData,60000);setInterval(loadLive,10000);
+</script>
+</body>
+</html>
+"""
+
+
+def running_names(proc="/proc"):
+    """Names of the running processes, or None where this system hides other users'."""
+    try:
+        if not os.access(os.path.join(proc, "1", "comm"), os.R_OK):
+            return None
+        names = set()
+        for pid in os.listdir(proc):
+            if pid.isdigit():
+                try:
+                    with open(os.path.join(proc, pid, "comm")) as f:
+                        names.add(f.read().strip())
+                except OSError:
+                    pass                        # the process ended while we looked
+        return names
+    except OSError:
+        return None
+
+
+class DecoderWatch:
+    """Notices which demodulator feeds readsb, airspy_adsb or stream1090, and records an
+    event when that changes for longer than a minute, so a switch is marked on the charts
+    even without a note. A decoder that systemd restarts within the minute isn't a change."""
+    KNOWN = ("airspy_adsb", "stream1090")       # stream1090_airspy and the like count as stream1090
+
+    def __init__(self, col, proc="/proc"):
+        self.col, self.proc = col, proc
+        self.current = None                     # "" = none running; None = not looked yet
+        self.pending = None                     # (name, since) while a change waits out the minute
+        self.next = 0.0
+        self.seen = None                        # what the last look found, for the page
+        self.ever = False                       # a known decoder has been seen since start
+
+    def which(self):
+        names = running_names(self.proc)
+        if names is None:
+            return None
+        return "+".join(k for k in self.KNOWN if any(n == k or n.startswith(k) for n in names))
+
+    def check(self, now):
+        if now < self.next:
+            return
+        self.next = now + 10
+        name = self.which()
+        if name is None:
+            return
+        self.seen = name
+        if name:
+            self.ever = True
+            self.col.note_decoder(name)
+        if self.current is None:
+            self.current = name
+            return
+        if name == self.current:
+            self.pending = None
+            return
+        if self.pending is None or self.pending[0] != name:
+            self.pending = (name, now)
+            return
+        if now - self.pending[1] >= Collector.BLIP:
+            old, since = self.current, self.pending[1]
+            if old and name:
+                text = f"1090 MHz decoder changed: {old} → {name}"
+            elif name:
+                text = f"1090 MHz decoder started: {name}"
+            else:
+                text = f"1090 MHz decoder stopped: {old} not running"
+            log(text)
+            self.col.event(text, quiet_for=0, when=since)
+            self.current, self.pending = name, None
+
+
+class AirspyStats:
+    """airspy_adsb's own stats file (written about once a minute): how many USB buffers it
+    lost, which is the sign of a USB link or CPU that can't keep up with the Airspy.
+
+    The chip only makes sense while airspy_adsb runs. A receiver switched to another
+    demodulator (stream1090, say) can keep airspy_adsb's last file in /run until a reboot,
+    so when no airspy_adsb process is running the chip is left off rather than reported
+    as stale. If this system hides other users' processes, that check is skipped."""
+    PROCESS = "airspy_adsb"
+
+    def __init__(self, path, proc="/proc"):
+        self.path = path
+        self.proc = proc
+        self.cache = (0.0, None)
+        self.warned = False
+        self.was_running = None
+
+    def running(self):
+        """True or False, or None when other users' processes can't be seen here."""
+        names = running_names(self.proc)
+        return None if names is None else self.PROCESS in names
+
+    def read(self):
+        now = time.time()
+        if not self.path or now - self.cache[0] < 5:
+            return self.cache[1]
+        out = None
+        try:
+            mtime = os.stat(self.path).st_mtime
+            with open(self.path) as f:
+                d = json.load(f)
+            lb = d.get("lost_buffers") if isinstance(d, dict) else None
+            if isinstance(lb, (int, float)) and not isinstance(lb, bool):
+                out = {"lost_buffers": int(lb), "age": max(0, int(now - mtime))}
+        except FileNotFoundError:
+            pass                                # not an Airspy receiver: no chip
+        except (OSError, ValueError) as e:
+            if not self.warned:
+                log(f"cannot read {self.path} ({e}); no lost-buffers chip")
+                self.warned = True
+        if out is not None:
+            run = self.running()
+            if run is not None and run != self.was_running:
+                if self.was_running is not None or not run:
+                    log("airspy_adsb is running; lost-buffers chip shown" if run
+                        else "airspy_adsb is not running; lost-buffers chip hidden")
+                self.was_running = run
+            if run is False:
+                out = None
+        self.cache = (now, out)
+        return out
+
+
+def make_handler(col, state_dir, col978=None, mlog=None, airspy=None):
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code, ctype, body, shared=False):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if shared:                          # read-only data another fa-funnel page may compare against
+                self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
+                self._send(200, "text/html; charset=utf-8", PAGE.encode())
+            elif path == "/data.json":
+                snap = col.snapshot()
+                if mlog:
+                    snap["mlat"] = mlog.snapshot(col.period)
+                if col978:
+                    snap["uat"] = col978.snapshot(with_notes=False)
+                self._send(200, "application/json", json.dumps(snap).encode(), shared=True)
+            elif path == "/live.json":
+                live = col.live_snapshot()
+                if airspy:
+                    live["airspy"] = airspy.read()
+                w = getattr(col, "decoder_watch", None)
+                if w and w.seen is not None:
+                    live["decoder"] = {"name": w.seen, "ever": w.ever}
+                if col978:
+                    live["uat"] = col978.live_snapshot()
+                self._send(200, "application/json", json.dumps(live).encode(), shared=True)
+            elif path == "/stations.json" and col978:
+                # same-origin only: station distances would give away the receiver's location
+                body = json.dumps(col978.stations_snapshot(receiver_location(col))).encode()
+                self._send(200, "application/json", body)
+            elif path in ("/hourly.csv", "/daily.csv", "/uat_hourly.csv", "/uat_daily.csv", "/mlat.csv"):
+                try:
+                    with open(os.path.join(state_dir, path[1:]), "rb") as f:
+                        body = f.read()
+                except OSError:
+                    fields = (FIELDS_978 if path.startswith("/uat_") else
+                              MLAT_FIELDS if path == "/mlat.csv" else FIELDS)
+                    body = (",".join(fields) + "\n").encode()
+                self._send(200, "text/csv; charset=utf-8", body)
+            else:
+                self._send(404, "text/plain", b"not found\n")
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+# ---------------------------------------------------------------- --check
+
+def read_aircraft_json(path):
+    """readsb's aircraft.json: (time, {hex: messages}), or None if it can't be read."""
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return float(d["now"]), {a["hex"]: a for a in d["aircraft"] if "messages" in a}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def per_plane_rates(a, b):
+    """Messages per second for each aircraft heard in both aircraft.json snapshots. readsb
+    counts a message for an aircraft only once it has tied it to that aircraft, so these
+    are verified messages."""
+    if not a or not b or b[0] <= a[0]:
+        return None
+    span = b[0] - a[0]
+    rates = []
+    for hx, x in b[1].items():
+        y = a[1].get(hx)
+        if y is not None and x.get("seen", 99) < 10 and x["messages"] >= y["messages"]:
+            adsb = str(x.get("type", "")).startswith(("adsb", "adsr"))
+            rates.append(((x["messages"] - y["messages"]) / span, adsb))
+    return span, rates
+
+
+def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircraft.json"):
+    """Watch readsb and a faup1090 copy side by side for secs seconds and print a summary."""
+    from collections import Counter
+    out = {}
+    snap0 = read_aircraft_json(aircraft_json)
+
+    def rs():
+        try:
+            sock = socket.create_connection((host, port), timeout=5)
+        except OSError as e:
+            out["rs_err"] = str(e)
+            return
+        sock.settimeout(1.0)
+        frames, unv, df11, df11_addr, ac = Counter(), Counter(), Counter(), Counter(), {}
+        es_addr = Counter()                     # DF17/DF18 addresses and how often each was heard
+        reader, dec = BeastReader(), RsDecoder()
+        end = time.time() + secs
+        while time.time() < end:
+            try:
+                data = sock.recv(65536)
+            except socket.timeout:
+                continue
+            if not data:
+                break
+            now = time.time()
+            for t, fr in reader.feed(data):
+                if t == 0x31:
+                    frames["Mode A/C"] += 1
+                    continue
+                if int.from_bytes(fr[0:6], "big") == MLAT_MAGIC:
+                    frames["MLAT results"] += 1
+                    continue
+                msg = fr[7:]
+                df = msg[0] >> 3
+                frames["DF%d" % df] += 1
+                if df in (17, 18) and len(msg) == 14 and not (df == 18 and msg[0] & 7 == 4):
+                    h = "%02X%02X%02X" % (msg[1], msg[2], msg[3])
+                    es_addr[("~" + h) if df == 18 and msg[0] & 7 in (1, 3, 5) else h] += 1
+                if df == 11 and len(msg) == 7:
+                    r = crc24(msg[:4]) ^ int.from_bytes(msg[4:7], "big")
+                    df11["bad checksum" if r & 0xFFFF80 else "interrogator 0" if r == 0 else "other interrogator"] += 1
+                    df11_addr["%02X%02X%02X" % (msg[1], msg[2], msg[3])] += 1
+                x = dec.decode(t, fr, now)
+                if x is UNVERIFIED:
+                    unv["DF%d" % df] += 1
+                elif x:
+                    ac[x[0]] = ac.get(x[0], False) or x[1]
+            dec.expire(now)
+        sock.close()
+        out["rs"] = (frames, unv, df11, df11_addr, ac, es_addr)
+
+    def fa():
+        cmd = shlex.split(faup_override) if faup_override else find_faup_cmd()
+        if not cmd:
+            out["fa_err"] = "PiAware's faup1090 is not running, so its command line is unknown"
+            return
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError as e:
+            out["fa_err"] = str(e)
+            return
+        timer = threading.Timer(secs, p.terminate)
+        timer.start()
+        lines, addrtypes, sources, ac, maybe_other, with_pos, pos_lines = 0, Counter(), Counter(), {}, {}, set(), 0
+        for line in p.stdout:
+            x = parse_faup(line)
+            if not x:
+                continue
+            lines += 1
+            f = line.rstrip("\n").split("\t")
+            d = dict(zip(f[0::2], f[1::2]))
+            addrtypes[d.get("addrtype", "(not given)")] += 1
+            for k, v in d.items():
+                parts = v.rsplit(" ", 2)
+                if k not in ("_v", "clock", "hexid", "addrtype") and len(parts) == 3 and parts[1].isdigit():
+                    sources[parts[2]] += 1
+            hexid, adsb = x[0], x[1]
+            ac[hexid] = ac.get(hexid, False) or adsb
+            if x[2]:
+                with_pos.add(hexid)
+                pos_lines += 1
+            kept = maybe_other.setdefault(hexid, [])
+            if len(kept) < 2:
+                kept.append(line.strip())
+        timer.cancel()
+        p.wait()
+        samples = [ln for h, kept in maybe_other.items() if h not in with_pos for ln in kept][:6]
+        out["fa"] = (lines, addrtypes, sources, ac, samples, with_pos, pos_lines)
+
+    print(f"fa-funnel {VERSION}: watching readsb ({host}:{port}) and a faup1090 copy for {secs} seconds...", flush=True)
+    threads = [threading.Thread(target=rs), threading.Thread(target=fa)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(secs + 30)
+    snap1 = read_aircraft_json(aircraft_json)
+
+    def show(title, counter, total=None):
+        print(f"  {title}")
+        for k, v in sorted(counter.items(), key=lambda kv: -kv[1]):
+            share = f"  ({100 * v / total:.1f}%)" if total else ""
+            print(f"    {k:<22}{v:>10,}{share}")
+
+    print("\nreadsb")
+    if "rs_err" in out:
+        print(f"  could not connect: {out['rs_err']}")
+    elif "rs" in out:
+        frames, unv, df11, df11_addr, ac, es_addr = out["rs"]
+        total = sum(v for k, v in frames.items() if k.startswith("DF"))
+        print(f"  Mode S frames: {total:,} ({total / secs:,.0f}/s), "
+              f"{sum(unv.values()):,} not tied to a known aircraft")
+        n_ac = max(1, len(ac))
+        print(f"    {'type':<14}{'frames':>10}{'share':>9}{'unverified':>13}{'of type':>9}{'verified/s':>12}{'per aircraft/s':>16}")
+        for k, v in sorted(((k, v) for k, v in frames.items() if k.startswith("DF")), key=lambda kv: -kv[1]):
+            u = unv.get(k, 0)
+            vs = (v - u) / secs
+            print(f"    {k:<14}{v:>10,}{100 * v / total:>8.1f}%{u:>13,}{100 * u / v:>8.1f}%{vs:>12,.1f}{vs / n_ac:>16.3f}")
+        print(f"    verified = frames tied to a known aircraft; per aircraft = verified/s over the {len(ac):,} aircraft counted below")
+        other = {k: v for k, v in frames.items() if not k.startswith("DF")}
+        if other:
+            show("also:", Counter(other))
+        if df11:
+            once = sum(1 for v in df11_addr.values() if v == 1)
+            show("DF11 checksum:", df11, sum(df11.values()))
+            print(f"    {len(df11_addr):,} different DF11 addresses, {once:,} of them heard only once")
+        adsb = sum(1 for v in ac.values() if v)
+        print(f"  aircraft counted: {len(ac):,} ({adsb:,} ADS-B, {len(ac) - adsb:,} Mode S only)")
+        once = sum(1 for v in es_addr.values() if v == 1)
+        print(f"  ADS-B (DF17/DF18) addresses: {len(es_addr):,}, {once:,} of them heard only once (not counted)")
+        pp = per_plane_rates(snap0, snap1)
+        if pp and pp[1]:
+            def stats(name, rs):
+                v = sorted(rs)
+                if not v:
+                    return f"    {name:<14}   0 aircraft"
+                return (f"    {name:<14}{len(v):4d} aircraft   median {statistics.median(v):5.1f}   mean {statistics.mean(v):5.1f}"
+                        f"   90th pct {v[min(len(v) - 1, int(0.9 * len(v)))]:5.1f}   max {v[-1]:5.1f}")
+            print(f"  messages per aircraft per second (readsb's {aircraft_json}, {pp[0]:.0f} s; verified only):")
+            print(stats("all aircraft", [r for r, _ in pp[1]]))
+            print(stats("ADS-B", [r for r, a in pp[1] if a]))
+            print(stats("Mode S only", [r for r, a in pp[1] if not a]))
+        else:
+            print(f"  messages per aircraft per second: not available (could not read {aircraft_json} twice)")
+    print("\nFlightAware side (faup1090 copy)")
+    if "fa_err" in out:
+        print(f"  {out['fa_err']}")
+    elif "fa" in out:
+        lines, addrtypes, sources, ac, samples, with_pos, pos_lines = out["fa"]
+        npos = sum(1 for h in ac if h in with_pos)
+        print(f"  reports: {lines:,} ({pos_lines:,} with a position, {lines - pos_lines:,} without)")
+        print(f"  aircraft: {len(ac):,} ({npos:,} with a position, {len(ac) - npos:,} without;"
+              f" FlightAware's stats page counts these as ADS-B and Other)")
+        show("addrtype field:", addrtypes, lines)
+        show("source letters on data fields:", sources)
+        if "rs" in out:
+            es_addr = out["rs"][5]
+            missing = {h: n for h, n in es_addr.items() if h not in ac}
+            if missing:
+                single = sum(1 for n in missing.values() if n == 1)
+                print(f"  ADS-B addresses readsb heard that faup1090 never reported: {len(missing):,} "
+                      f"({single:,} heard only once, {len(missing) - single:,} more than once)")
+                repeat = sorted(((n, h) for h, n in missing.items() if n > 1), reverse=True)[:8]
+                if repeat:
+                    print("    heard more than once but never reported: " +
+                          ", ".join(f"{h} ({n} msgs)" for n, h in repeat))
+        if samples:
+            print("  sample reports from aircraft without a position (Other):")
+            for line in samples:
+                print("    " + line[:300])
+        else:
+            print("  every aircraft reported had a position")
+    print()
+
+
+# ---------------------------------------------------------------- main
+
+def start_event(state_dir):
+    """"fa-funnel <version> started", or "fa-funnel updated to <version>" when the state
+    directory was last used by another version (or by one from before version numbers)."""
+    path = os.path.join(state_dir, "version")
+    try:
+        with open(path) as f:
+            prev = f.read().strip()
+    except OSError:
+        prev = "unversioned" if os.path.exists(os.path.join(state_dir, "hourly.csv")) else None
+    try:
+        with open(path, "w") as f:
+            f.write(VERSION + "\n")
+    except OSError:
+        pass
+    return f"fa-funnel updated to {VERSION}" if prev and prev != VERSION else f"fa-funnel {VERSION} started"
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Compare what readsb (and dump978-fa, on 978 MHz) decodes with what PiAware reports to FlightAware.")
+    ap.add_argument("--version", action="version", version=f"fa-funnel {VERSION}")
+    ap.add_argument("--readsb-host", default="127.0.0.1", help="readsb host (default 127.0.0.1)")
+    ap.add_argument("--readsb-port", type=int, default=30005, help="readsb Beast output port (default 30005)")
+    ap.add_argument("--faup-cmd", help="faup1090 command to run (default: copy PiAware's)")
+    ap.add_argument("--uat-host", default="127.0.0.1", help="dump978-fa host, for 978 MHz (default 127.0.0.1)")
+    ap.add_argument("--uat-port", type=int, default=30978, help="dump978-fa raw output port (default 30978)")
+    ap.add_argument("--faup978-cmd", help="faup978 command to run (default: copy PiAware's)")
+    ap.add_argument("--no-uat", action="store_true", help="leave 978 MHz out entirely")
+    ap.add_argument("--no-mlat", action="store_true", help="don't read MLAT sync from PiAware's log")
+    ap.add_argument("--airspy-stats", default="/run/airspy_adsb/stats.json", metavar="PATH",
+                    help="airspy_adsb's stats file, for the lost-buffers chip, shown while airspy_adsb runs "
+                         "(default: %(default)s; none to turn off)")
+    ap.add_argument("--mlat-log-cmd", help=argparse.SUPPRESS)                        # testing only
+    ap.add_argument("--state-dir", default=os.environ.get("STATE_DIRECTORY", "/var/lib/fa-funnel"),
+                    help="where the CSV files and state live (default /var/lib/fa-funnel)")
+    ap.add_argument("--listen", default="0.0.0.0", help="web page address (default all interfaces)")
+    ap.add_argument("--port", type=int, default=8091, help="web page port (default 8091)")
+    ap.add_argument("--keep-days", type=int, default=0,
+                    help="days of hourly rows to keep, in hourly.csv, uat_hourly.csv and mlat.csv (default 0 = keep everything)")
+    ap.add_argument("--keep-daily-days", type=int, default=0,
+                    help="days of daily rows to keep, in daily.csv and uat_daily.csv (default 0 = keep everything)")
+    ap.add_argument("--name", help="site name at the start of the page title (default: this computer's hostname)")
+    ap.add_argument("--peer", help="another fa-funnel page to compare with, e.g. http://otherbox:8091")
+    ap.add_argument("--note", help="add a note to the charts and exit, e.g. --note \"switched to stream1090\"")
+    ap.add_argument("--at", help="time for --note, in UTC: 2026-12-04T14:00Z or 14:00 (default now)")
+    ap.add_argument("--check", type=int, metavar="SECONDS",
+                    help="watch readsb and a faup1090 copy for SECONDS, print what was seen (1090 MHz only), and exit")
+    ap.add_argument("--aircraft-json", default="/run/readsb/aircraft.json", metavar="PATH",
+                    help="readsb's aircraft.json, for --check's messages per aircraft (default: %(default)s)")
+    ap.add_argument("--period", type=int, default=3600, help=argparse.SUPPRESS)       # testing only
+    ap.add_argument("--day-factor", type=int, default=24, help=argparse.SUPPRESS)     # testing only
+    args = ap.parse_args()
+
+    if args.check:
+        run_check(args.readsb_host, args.readsb_port, args.faup_cmd, max(5, args.check), args.aircraft_json)
+        return
+
+    if args.note:
+        try:
+            when = parse_when(args.at) if args.at else None
+            os.makedirs(args.state_dir, exist_ok=True)
+            append_note(args.state_dir, "notes.csv", args.note, "note", when)
+        except (ValueError, OSError) as e:
+            sys.exit(f"could not add note: {e}")
+        print(f"note added to {os.path.join(args.state_dir, 'notes.csv')}")
+        return
+
+    col = Collector(args.state_dir, args.period, args.period * args.day_factor,
+                    max(0, args.keep_days), max(0, args.keep_daily_days), args.peer, args.name)
+    col.event(start_event(args.state_dir), quiet_for=0)
+    col.decoder_watch = DecoderWatch(col)
+    col978 = None
+    if not args.no_uat:
+        col978 = Collector(args.state_dir, args.period, args.period * args.day_factor,
+                           max(0, args.keep_days), max(0, args.keep_daily_days), None, args.name,
+                           band=BAND_978)
+    cols = [c for c in (col, col978) if c]
+    mlog = None if args.no_mlat else MlatLog(args.state_dir, max(0, args.keep_days))
+    stop = threading.Event()
+
+    def on_signal(_signum, _frame):
+        for c in cols:
+            c.stopping = True
+        stop.set()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    airspy = None if args.airspy_stats.lower() == "none" else AirspyStats(args.airspy_stats)
+    server = ThreadingHTTPServer((args.listen, args.port), make_handler(col, args.state_dir, col978, mlog, airspy))
+    server.daemon_threads = True
+    workers = [
+        threading.Thread(target=resilient(readsb_worker, "readsb reader", stop),
+                         args=(col, args.readsb_host, args.readsb_port, stop), daemon=True),
+        threading.Thread(target=resilient(faup_worker, "faup1090 reader", stop), args=(col, args.faup_cmd, stop), daemon=True),
+        threading.Thread(target=ticker, args=(cols, stop, col.decoder_watch), daemon=True),
+        threading.Thread(target=server.serve_forever, daemon=True),
+    ]
+    if mlog:
+        workers.append(threading.Thread(target=resilient(mlat_worker, "MLAT log reader", stop),
+                                        args=(mlog, args.mlat_log_cmd, stop), daemon=True))
+    if col978:
+        workers += [
+            threading.Thread(target=resilient(uat_worker, "dump978-fa reader", stop),
+                             args=(col978, args.uat_host, args.uat_port, stop), daemon=True),
+            threading.Thread(target=resilient(faup_worker, "faup978 reader", stop), args=(col978, args.faup978_cmd, stop, "faup978",
+                                                       find_faup978_cmd, faup978_parser()), daemon=True),
+        ]
+    for w in workers:
+        w.start()
+    log(f"fa-funnel {VERSION}: web page on http://{args.listen}:{args.port}/ ; data in {args.state_dir}")
+
+    while not stop.wait(1):
+        pass
+    log("stopping")
+    col.event("fa-funnel stopped", quiet_for=0)
+    server.shutdown()
+    if mlog:
+        mlog.flush()
+    for c in cols:
+        c.finish()
+        proc = c.faup_proc
+        if proc and proc.poll() is None:
+            proc.terminate()
+        c.save_state()
+    log("state saved")
+
+
+if __name__ == "__main__":
+    main()

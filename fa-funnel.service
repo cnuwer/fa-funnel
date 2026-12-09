@@ -1,0 +1,24 @@
+[Unit]
+Description=fa-funnel: what readsb decodes vs what PiAware reports to FlightAware
+After=network-online.target readsb.service piaware.service
+Wants=network-online.target
+
+[Service]
+# Runs as PiAware's own user, so its faup1090 copy has exactly PiAware's permissions.
+User=piaware
+# Lets fa-funnel read PiAware's log for the MLAT sync count (read-only).
+SupplementaryGroups=systemd-journal
+# Extra options, e.g. FA_FUNNEL_OPTS="--peer http://otherbox:8091", go in /etc/default/fa-funnel
+EnvironmentFile=-/etc/default/fa-funnel
+ExecStart=/usr/bin/python3 -I /usr/local/bin/fa-funnel $FA_FUNNEL_OPTS
+StateDirectory=fa-funnel
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
