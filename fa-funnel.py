@@ -64,7 +64,7 @@ import time
 import traceback
 from collections import OrderedDict, deque
 
-VERSION = "1.0.17"                               # shown on the page, in the log and by --version
+VERSION = "1.0.18"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -3384,20 +3384,33 @@ def read_aircraft_json(path):
         return None
 
 
-def per_plane_rates(a, b):
-    """Messages per second for each aircraft heard in both aircraft.json snapshots. readsb
+CHECK_SNAP_EVERY = 30      # seconds between aircraft.json readings during --check
+
+
+def per_plane_rates(snaps):
+    """Messages per second for each aircraft, from aircraft.json snapshots taken during the
+    run. Each aircraft's messages and time are added up over the intervals in which it was
+    current at both ends, so aircraft that came and went during a long run count for the
+    time they were there. An aircraft needs at least one full interval to be listed. readsb
     counts a message for an aircraft only once it has tied it to that aircraft, so these
-    are verified messages."""
-    if not a or not b or b[0] <= a[0]:
+    are verified messages. Returns (seconds covered, [(rate, is_adsb)]) or None."""
+    snaps = [x for x in snaps if x]
+    if len(snaps) < 2 or snaps[-1][0] <= snaps[0][0]:
         return None
-    span = b[0] - a[0]
-    rates = []
-    for hx, x in b[1].items():
-        y = a[1].get(hx)
-        if y is not None and x.get("seen", 99) < 10 and x["messages"] >= y["messages"]:
-            adsb = str(x.get("type", "")).startswith(("adsb", "adsr"))
-            rates.append(((x["messages"] - y["messages"]) / span, adsb))
-    return span, rates
+    acc = {}
+    for a, b in zip(snaps, snaps[1:]):
+        span = b[0] - a[0]
+        if span <= 0:
+            continue
+        for hx, x in b[1].items():
+            y = a[1].get(hx)
+            if (y is not None and x.get("seen", 99) < 10 and y.get("seen", 99) < 10
+                    and x["messages"] >= y["messages"]):
+                e = acc.setdefault(hx, [0, 0.0, False])
+                e[0] += x["messages"] - y["messages"]
+                e[1] += span
+                e[2] = e[2] or str(x.get("type", "")).startswith(("adsb", "adsr"))
+    return snaps[-1][0] - snaps[0][0], [(m / t, adsb) for m, t, adsb in acc.values() if t > 0]
 
 
 def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircraft.json"):
@@ -3415,6 +3428,8 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
         sock.settimeout(1.0)
         frames, unv, df11, df11_addr, ac = Counter(), Counter(), Counter(), Counter(), {}
         es_addr = Counter()                     # DF17/DF18 addresses and how often each was heard
+        df11_code = {}                          # address -> [interrogator 0, other interrogator]
+        heard = {}                              # counted aircraft -> [first, last] time heard
         reader, dec = BeastReader(), RsDecoder()
         end = time.time() + secs
         while time.time() < end:
@@ -3442,14 +3457,22 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
                     r = crc24(msg[:4]) ^ int.from_bytes(msg[4:7], "big")
                     df11["bad checksum" if r & 0xFFFF80 else "interrogator 0" if r == 0 else "other interrogator"] += 1
                     df11_addr["%02X%02X%02X" % (msg[1], msg[2], msg[3])] += 1
+                    if not r & 0xFFFF80:
+                        df11_code.setdefault("%02X%02X%02X" % (msg[1], msg[2], msg[3]), [0, 0])[r != 0] += 1
                 x = dec.decode(t, fr, now)
                 if x is UNVERIFIED:
                     unv["DF%d" % df] += 1
                 elif x:
                     ac[x[0]] = ac.get(x[0], False) or x[1]
+                    h = heard.get(x[0])
+                    if h:
+                        h[1] = now
+                    else:
+                        heard[x[0]] = [now, now]
             dec.expire(now)
         sock.close()
         out["rs"] = (frames, unv, df11, df11_addr, ac, es_addr)
+        out["rs_more"] = (df11_code, heard)
 
     def fa():
         cmd = shlex.split(faup_override) if faup_override else find_faup_cmd()
@@ -3493,9 +3516,12 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
     threads = [threading.Thread(target=rs), threading.Thread(target=fa)]
     for t in threads:
         t.start()
+    snaps, start = [snap0], time.time()
+    while time.time() < start + secs:          # read aircraft.json every 30 s while the run lasts
+        time.sleep(max(0.0, min(CHECK_SNAP_EVERY, start + secs - time.time())))
+        snaps.append(read_aircraft_json(aircraft_json))
     for t in threads:
         t.join(secs + 30)
-    snap1 = read_aircraft_json(aircraft_json)
 
     def show(title, counter, total=None):
         print(f"  {title}")
@@ -3511,13 +3537,17 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
         total = sum(v for k, v in frames.items() if k.startswith("DF"))
         print(f"  Mode S frames: {total:,} ({total / secs:,.0f}/s), "
               f"{sum(unv.values()):,} not tied to a known aircraft")
-        n_ac = max(1, len(ac))
+        df11_code, heard = out.get("rs_more", ({}, {}))
+        # aircraft present on average: each counted aircraft from first to last time it was heard
+        present = sum(max(1.0, b - a) for a, b in heard.values()) / secs if heard else len(ac)
+        n_ac = max(1.0, min(present, len(ac)) if heard else len(ac))
         print(f"    {'type':<14}{'frames':>10}{'share':>9}{'unverified':>13}{'of type':>9}{'verified/s':>12}{'per aircraft/s':>16}")
         for k, v in sorted(((k, v) for k, v in frames.items() if k.startswith("DF")), key=lambda kv: -kv[1]):
             u = unv.get(k, 0)
             vs = (v - u) / secs
             print(f"    {k:<14}{v:>10,}{100 * v / total:>8.1f}%{u:>13,}{100 * u / v:>8.1f}%{vs:>12,.1f}{vs / n_ac:>16.3f}")
-        print(f"    verified = frames tied to a known aircraft; per aircraft = verified/s over the {len(ac):,} aircraft counted below")
+        print(f"    verified = frames tied to a known aircraft; per aircraft = verified/s over the {n_ac:,.1f} aircraft"
+              f" present on average ({len(ac):,} counted over the run, each from first to last heard)")
         other = {k: v for k, v in frames.items() if not k.startswith("DF")}
         if other:
             show("also:", Counter(other))
@@ -3525,11 +3555,21 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
             once = sum(1 for v in df11_addr.values() if v == 1)
             show("DF11 checksum:", df11, sum(df11.values()))
             print(f"    {len(df11_addr):,} different DF11 addresses, {once:,} of them heard only once")
+            groups = {"ADS-B": [0, 0, 0], "Mode S only": [0, 0, 0], "not counted": [0, 0, 0]}
+            for h, (z, o) in df11_code.items():
+                g = groups["not counted" if h not in ac else "ADS-B" if ac[h] else "Mode S only"]
+                g[0] += 1; g[1] += o; g[2] += z
+            print(f"  DF11 by kind of aircraft (checksum good):")
+            print(f"    {'':<14}{'addresses':>10}{'other interrogator':>27}{'interrogator 0':>25}")
+            for name, (n, o, z) in groups.items():
+                t = max(1, o + z)
+                print(f"    {name:<14}{n:>10,}{o:>17,} ({100 * o / t:5.1f}%){z:>15,} ({100 * z / t:5.1f}%)")
+            print("    not counted = DF11 addresses never tied to an aircraft (noise, or heard too briefly)")
         adsb = sum(1 for v in ac.values() if v)
         print(f"  aircraft counted: {len(ac):,} ({adsb:,} ADS-B, {len(ac) - adsb:,} Mode S only)")
         once = sum(1 for v in es_addr.values() if v == 1)
         print(f"  ADS-B (DF17/DF18) addresses: {len(es_addr):,}, {once:,} of them heard only once (not counted)")
-        pp = per_plane_rates(snap0, snap1)
+        pp = per_plane_rates(snaps)
         if pp and pp[1]:
             def stats(name, rs):
                 v = sorted(rs)
@@ -3537,12 +3577,14 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
                     return f"    {name:<14}   0 aircraft"
                 return (f"    {name:<14}{len(v):4d} aircraft   median {statistics.median(v):5.1f}   mean {statistics.mean(v):5.1f}"
                         f"   90th pct {v[min(len(v) - 1, int(0.9 * len(v)))]:5.1f}   max {v[-1]:5.1f}")
-            print(f"  messages per aircraft per second (readsb's {aircraft_json}, {pp[0]:.0f} s; verified only):")
+            n_snaps = sum(1 for x in snaps if x)
+            print(f"  messages per aircraft per second (readsb's {aircraft_json}, read {n_snaps} times over"
+                  f" {pp[0]:.0f} s; each aircraft over the time it was current; verified only):")
             print(stats("all aircraft", [r for r, _ in pp[1]]))
             print(stats("ADS-B", [r for r, a in pp[1] if a]))
             print(stats("Mode S only", [r for r, a in pp[1] if not a]))
         else:
-            print(f"  messages per aircraft per second: not available (could not read {aircraft_json} twice)")
+            print(f"  messages per aircraft per second: not available (could not read {aircraft_json} at least twice)")
     print("\nFlightAware side (faup1090 copy)")
     if "fa_err" in out:
         print(f"  {out['fa_err']}")
