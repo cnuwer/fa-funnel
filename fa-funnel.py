@@ -64,7 +64,7 @@ import time
 import traceback
 from collections import OrderedDict, deque
 
-VERSION = "1.0.19"                               # shown on the page, in the log and by --version
+VERSION = "1.0.21"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -1284,7 +1284,9 @@ class Collector:
             return t
 
         first = int(self.started) + 1            # first whole second with data
-        span = max(1, min(60, cur - first))
+        # the cards show the latest complete 10 seconds, the same span as the trendline's last
+        # point (the last 60 seconds before 1.0.21); less just after a start
+        span = max(1, min(10, cur - first))
         last = window(cur - span, cur)
         history = []
         for k in range(60, 0, -1):              # 10-second bins over the last 10 minutes
@@ -2089,7 +2091,7 @@ tr.fresh td{animation:fresh 3s ease-out}
 </header>
 
 <h2>Right now</h2>
-<p class="note2">Rates over the last 60 seconds; the small lines show the last 10 minutes. Updates every 10 seconds.</p>
+<p class="note2">Rates over the latest 10 seconds (numerical values); the trendlines show the last 10 minutes. Updates every 10 seconds.</p>
 <div class="livegrid" id="live"></div>
 <div class="tablewrap feedwrap"><div class="feedhead"><h3>Latest dozen aircraft reported to FlightAware</h3></div><table id="feed"></table></div>
 <div id="stations-wrap" hidden><h3 class="h3gap">Ground stations heard (last 10 minutes)</h3>
@@ -2501,7 +2503,7 @@ const CFG={
     {k:"msgs",label:"Aircraft messages per minute",note:"from aircraft and ground-station rebroadcasts",color:"--s1",fmt:v=>NF.format(Math.round(v))},
     {k:"up",label:"Ground station uplinks per second",note:"FIS-B broadcasts, steady whatever the traffic",color:"--s1",fmt:rate},
     {k:"reports",label:"Reports to FlightAware per minute",note:"faup978's summary reports",color:"--s2",fmt:v=>NF.format(Math.round(v))},
-    {label:"Aircraft signal",note:"average over the last minute",color:"--ink2",val:r=>r.rssin>0?r.rssi/r.rssin:null,fmt:v=>v==null?"–":v.toFixed(1)+" dBFS"}],
+    {label:"Aircraft signal",note:"average over the latest 10 seconds",color:"--ink2",val:r=>r.rssin>0?r.rssi/r.rssin:null,fmt:v=>v==null?"–":v.toFixed(1)+" dBFS"}],
   feedKind:f=>f.adsb?"UAT ADS-B":"TIS-B / ADS-R",
   funnel(el,t){
     trackRow(el,t,"dump978");
@@ -2661,7 +2663,7 @@ function renderTiles(t,lastRows){
   for(const [box,v,col] of later)sparkline(box,v,col,box.clientWidth);
   $("today-note").textContent="FlightAware's daily stats use UTC days, so these line up with its stats page. "+
     (vs?"Changes compare with yesterday up to the same hour ("+two(utc(vs.at).getUTCHours())+":00 UTC)"+(vs.today.partial||vs.yesterday.partial?"; one of the two days is partial.":"."):"Changes against yesterday appear once fa-funnel has run for a full day.")+
-    " The small lines show the last 24 hours.";
+    " The trendlines show the last 24 hours.";
 }
 
 /* ---------- tables ---------- */
@@ -3176,7 +3178,7 @@ function renderMlat(xs,rows,base){
   const series=peerMl?[{name:A,color:"--site",values:own.map(x=>x?x.avg:null)},{name:PEER.site,color:"--peer",values:xs.map(x=>{const q=peerMl.get(x);return q?q.avg:null;})}]
     :[{name:"in sync",color:"--mlat",values:own.map(x=>x?x.avg:null)}];
   lineChart($("c-mlat"),Object.assign({},base,{title:"Nearby receivers in MLAT sync",
-    desc:peerMl?"Hourly average from each site's PiAware log; "+A+" is violet, "+PEER.site+" is yellow":"Hourly average of PiAware's 15-minute readings",fmt:v=>nf(Math.round(v)),series:series,
+    desc:peerMl?"Hourly average from each site's PiAware log; "+A+" is violet, "+PEER.site+" is orange":"Hourly average of PiAware's 15-minute readings",fmt:v=>nf(Math.round(v)),series:series,
     empty:ml.reading?"No MLAT lines in PiAware's log for this range yet.":"Not reading PiAware's log yet.",
     extra:i=>{const x=own[i];if(!x)return null;return (peerMl?A+": ":"")+"range "+nf(x.min)+"–"+nf(x.max)+" over "+x.n+" readings"+(x.positions_per_min!=null?" · "+x.positions_per_min.toFixed(1)+" MLAT positions/min":"");}}));
   for(const [id,key,title,descr,fmt,diff] of [
@@ -3185,7 +3187,7 @@ function renderMlat(xs,rows,base){
     const mine=own.map(x=>x&&x[key]!=null?x[key]:null);
     const series=peerMl?[{name:A,color:"--site",values:mine},{name:PEER.site,color:"--peer",values:xs.map(x=>{const q=peerMl.get(x);return q&&q[key]!=null?q[key]:null;})}]
       :[{name:A,color:"--mlat",values:mine}];
-    lineChart($(id),Object.assign({},base,{title:title,desc:descr+(peerMl?"; "+A+" is violet, "+PEER.site+" is yellow":""),fmt:fmt,series:series},
+    lineChart($(id),Object.assign({},base,{title:title,desc:descr+(peerMl?"; "+A+" is violet, "+PEER.site+" is orange":""),fmt:fmt,series:series},
       peerMl?{diff:{mode:diff,label:A+" vs "+PEER.site}}:{},{empty:"No readings with this figure in this range yet."}));}
   const pts=[];
   xs.forEach((x,i)=>{const r=rows[i],q=own[i];if(r&&q)pts.push({x:r.rs_aircraft,y:q.avg,label:hourRange(x,P)});});
@@ -3211,7 +3213,7 @@ function renderPeerCharts(xs,rows,base){
     for(const id of ids)$(id).textContent="";return;}
   const A=D().site,B=p.site;
   $("peer-title").textContent=A+" compared with "+B+(BAND==="978"?" (978 MHz)":"");
-  $("peer-note").textContent="Same hours on both sites. "+A+" is violet, "+B+" is yellow.";
+  $("peer-note").textContent="Same hours on both sites. "+A+" is violet, "+B+" is orange.";
   const pby=new Map(p.hourly.map(r=>[r.start_epoch,r]));
   const prow=xs.map(x=>{const r=pby.get(x);return r&&!r.partial?r:null;});
   const pair=f=>[{name:A,color:"--site",values:rows.map(r=>r==null?null:f(r))},{name:B,color:"--peer",values:prow.map(r=>r==null?null:f(r))}];

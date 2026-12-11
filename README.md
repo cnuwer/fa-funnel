@@ -1,6 +1,6 @@
 # fa-funnel: what your receiver decodes vs what reaches FlightAware
 
-This guide describes fa-funnel 1.0.19 (December 10, 2026). The version you run is shown on its page; see Updating from an earlier version.
+This guide describes fa-funnel 1.0.21 (December 11, 2026). The version you run is shown on its page; see Updating from an earlier version.
 
 fa-funnel is an independent tool for people who feed FlightAware with PiAware. It is not affiliated with or endorsed by FlightAware.
 
@@ -92,7 +92,7 @@ The top of the page shows the last few minutes, refreshed every 10 seconds, so y
 | Reports to FlightAware per minute | Summary reports from the faup1090 copy |
 | Unverified replies per second | Messages not tied to a confirmed aircraft, such as address/parity replies from no recently heard aircraft or an address heard only once; almost always noise |
 
-Each rate covers the last 60 seconds. The small line in each card shows the last 10 minutes in 10-second steps; it starts empty after a restart, because these counts are kept in memory only.
+Each number is the rate over the latest complete 10 seconds, the closest a rate can come to a point-in-time reading, and the same value as the last point of the card's trendline. The trendline shows the last 10 minutes in 10-second steps. Before 1.0.21 the number averaged the last 60 seconds, so it moved more slowly than the trendline. The trendline starts empty after a restart, because these counts are kept in memory only.
 
 Below the cards, **Latest dozen aircraft reported to FlightAware** lists the newest report for each of the last 12 aircraft: time, address, callsign, altitude and speed as faup1090 sent them, and whether the aircraft has ADS-B data. A new row flashes briefly when it arrives. Aircraft without ADS-B often lack a callsign or speed.
 
@@ -106,9 +106,9 @@ Below the cards, **Latest dozen aircraft reported to FlightAware** lists the new
 
 Each bar is sized against the first step in its own row, so the rows are not on one scale. A line under the funnel gives the day's unverified replies, which are not counted as aircraft.
 
-The six tiles are running totals for the current UTC day, refreshed every minute. They reset at 00:00 UTC, when FlightAware's day also rolls over. Under each value, an arrow compares today with yesterday at the same point: today's total at the start of the current UTC hour against yesterday's total at that same hour, as a percentage (in points for the two percentage tiles, Track minutes passed and Aircraft passed). The comparison appears once fa-funnel has run for a full day, and the note above the funnel says when either day is partial. From 1.0.13 the tiles leave the comparison out when either day was already partial by that hour, since one side would be short, and when the counts are small: below 20 aircraft the tile gives the difference (▼ 3) rather than a percentage, and a percentage tile built on fewer than 20 says it has too few to compare. The small line in each tile shows the last 24 complete hours, and the coloured top edge matches the charts: blue for readsb, orange for FlightAware, aqua for a ratio, grey for unverified replies.
+The six tiles are running totals for the current UTC day, refreshed every minute. They reset at 00:00 UTC, when FlightAware's day also rolls over. Under each value, an arrow compares today with yesterday at the same point: today's total at the start of the current UTC hour against yesterday's total at that same hour, as a percentage (in points for the two percentage tiles, Track minutes passed and Aircraft passed). The comparison appears once fa-funnel has run for a full day, and the note above the funnel says when either day is partial. From 1.0.13 the tiles leave the comparison out when either day was already partial by that hour, since one side would be short, and when the counts are small: below 20 aircraft the tile gives the difference (▼ 3) rather than a percentage, and a percentage tile built on fewer than 20 says it has too few to compare. The trendline in each tile shows the last 24 complete hours, and the coloured top edge matches the charts: blue for readsb, orange for FlightAware, aqua for a ratio, grey for unverified replies.
 
-| Tile | What it counts | The small line under it |
+| Tile | What it counts | The trendline under it |
 | --- | --- | --- |
 | Track minutes passed | Aircraft-minutes with a readsb position that also had a position sent to FlightAware | The two minute counts behind the percentage |
 | Aircraft heard (readsb) | Unique aircraft readsb decoded today | Split into ADS-B and Mode S only |
@@ -198,7 +198,7 @@ The service adds its own events to `events.csv`: when it starts and stops, when 
 Every 15 minutes PiAware logs a line such as `Server status: synchronized with 612 nearby receivers`. fa-funnel reads these lines from PiAware's log, along with the MLAT positions per minute logged beside them, and keeps them in `mlat.csv`. When it starts, it reads back as far as the system log goes, so the charts can show history from before fa-funnel was installed.
 
 - **Status chip:** the latest reading, or "MLAT not synchronized" when PiAware reports none.
-- **Nearby receivers in MLAT sync:** the hourly average. Hovering an hour shows its range, the number of readings and MLAT positions per minute. With a comparison site set, both sites share this chart in their violet and yellow.
+- **Nearby receivers in MLAT sync:** the hourly average. Hovering an hour shows its range, the number of readings and MLAT positions per minute. With a comparison site set, both sites share this chart in their violet and orange.
 - **MLAT sync against traffic:** one dot per complete hour, aircraft heard by readsb against the average sync count. When the dots rise and then level off, the description gives the traffic at which the count stops rising and the level it holds above that, and a dashed line shows the fit. On the December 2026 receivers the count rose with traffic up to about 500 aircraft an hour, then held at about 610–630 on both sites, which looks like a limit on FlightAware's side rather than anything at the receiver. Without a clear levelling off, the description gives the correlation (r) instead.
 - **Heatmap:** "MLAT sync" shows the count hour by hour across the week.
 
@@ -265,7 +265,7 @@ sudo systemctl restart fa-funnel
 
 All options share that one line, so add any others (such as `--keep-days`) inside the same quotes.
 
-The page then shows a chip saying whether the other site is reachable, a daily table with both sites side by side (each site's decoder, aircraft, track minutes, position reports, and reports and aircraft without a position, sent to FlightAware, and verified messages and Mode S only aircraft, each with the difference, plus unverified replies), and hourly charts on the same hours: aircraft reported, track minutes sent to FlightAware, position reports and reports without a position sent, ADS-B aircraft and Mode S only aircraft heard, Other aircraft reported, position messages decoded and unverified replies, plus a wide chart comparing verified messages by type. Under each chart a small line shows the difference between the sites hour by hour (in percent, or as a count where the numbers are small), so a gap of a percent or two shows even when the two lines lie on top of each other. Track minutes are the fairest single measure of which receiver gives FlightAware more: the same aircraft, covered for more of their time in range. In these charts violet is the site you are viewing and yellow is the other, kept apart from the blue and orange that mean readsb and FlightAware.
+The page then shows a chip saying whether the other site is reachable, a daily table with both sites side by side (each site's decoder, aircraft, track minutes, position reports, and reports and aircraft without a position, sent to FlightAware, and verified messages and Mode S only aircraft, each with the difference, plus unverified replies), and hourly charts on the same hours: aircraft reported, track minutes sent to FlightAware, position reports and reports without a position sent, ADS-B aircraft and Mode S only aircraft heard, Other aircraft reported, position messages decoded and unverified replies, plus a wide chart comparing verified messages by type. Under each chart a difference line shows the gap between the sites hour by hour (in percent, or as a count where the numbers are small), so a gap of a percent or two shows even when the two lines lie on top of each other. Track minutes are the fairest single measure of which receiver gives FlightAware more: the same aircraft, covered for more of their time in range. In these charts violet is the site you are viewing and orange is the other, kept apart from the blue and orange that mean readsb and FlightAware.
 
 ![Four hourly charts comparing two receivers on one antenna, each with a line showing the percentage difference between them](images/two-site-charts.png)
 
@@ -357,7 +357,7 @@ All 978 counts are kept apart from the 1090 numbers, in `uat_hourly.csv`, `uat_d
 | Aircraft messages per minute | UAT messages from aircraft and rebroadcasts |
 | Ground station uplinks per second | FIS-B broadcasts decoded, steady whatever the traffic |
 | Reports to FlightAware per minute | faup978's summary reports |
-| Aircraft signal | Average signal of aircraft messages over the last minute, in dBFS |
+| Aircraft signal | Average signal of aircraft messages over the latest 10 seconds, in dBFS |
 
 The latest-reports table labels each aircraft **UAT ADS-B** or **TIS-B / ADS-R**.
 
@@ -367,7 +367,7 @@ Below it, **Ground stations heard (last 10 minutes)** lists every station heard:
 
 The funnel has the same three rows as on 1090 (track minutes, aircraft and messages), with dump978 in place of readsb. The aircraft and track rows count only aircraft sending their own UAT, because PiAware doesn't forward TIS-B or ADS-R rebroadcasts to FlightAware. The line under the funnel gives how many rebroadcast targets were heard, and how many ground stations and uplinks were heard today.
 
-| Tile | What it counts | The small line under it |
+| Tile | What it counts | The trendline under it |
 | --- | --- | --- |
 | Track minutes passed | Aircraft-minutes with a dump978 position that also had a position sent to FlightAware | The two minute counts behind the percentage |
 | UAT aircraft heard (dump978) | Unique aircraft sending their own UAT today | Rebroadcast targets heard, counted apart |
