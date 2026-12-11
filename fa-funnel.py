@@ -64,7 +64,7 @@ import time
 import traceback
 from collections import OrderedDict, deque
 
-VERSION = "1.0.18"                               # shown on the page, in the log and by --version
+VERSION = "1.0.19"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -82,8 +82,14 @@ DF_TRACKED = (0, 4, 5, 11, 16, 17, 18, 19, 20, 21)
 DF_FIELDS = [c for d in DF_TRACKED for c in (f"rs_df{d}", f"rs_df{d}_unv")] + ["rs_df_other", "rs_df_other_unv"]
 FIELDS = FIELDS + DF_FIELDS
 # From 1.0.15: aircraft with at least one report carrying a position (FlightAware's stats page
-# counts these as ADS-B and the rest as Other), and the decoder(s) seen feeding readsb.
+# counts nearly the same number as ADS-B), and the decoder(s) seen feeding readsb.
 FIELDS = FIELDS + ["fa_aircraft_pos", "decoder"]
+# From 1.0.19, to find out why FlightAware's Other figures differ from the reports and aircraft
+# without a position: position reports that repeat the aircraft's previous position, and the
+# aircraft without a position split by how many reports they had, non-ICAO addresses, and those
+# whose reports never carried an identity, altitude, speed or squawk.
+DIAG_FIELDS = ["fa_reports_pos_repeat", "fa_nopos_1report", "fa_nopos_2to4", "fa_nopos_nonicao", "fa_nopos_nodata"]
+FIELDS = FIELDS + DIAG_FIELDS
 TEXT_FIELDS = ("start_utc", "decoder")
 MLAT_BYTES = MLAT_MAGIC.to_bytes(6, "big")
 
@@ -285,7 +291,8 @@ def faup_info(d):
 
 
 def parse_faup(line):
-    """Return (hex, is_adsb, has_position, info) for one faup1090 TSV line, or None."""
+    """Return (hex, is_adsb, has_position, info, position_time, data_time, position_text) for
+    one faup1090 TSV line, or None."""
     d = faup_fields(line)
     if not d:
         return None
@@ -293,7 +300,8 @@ def parse_faup(line):
     # es_op_status is the raw ADS-B operational status message and carries no source letter
     adsb = d.get("addrtype", "").startswith(("adsb", "adsr")) or "es_op_status" in d or any(
         v.endswith(" A") for k, v in d.items() if k not in ("_v", "clock", "hexid"))
-    return hexid.upper(), adsb, "position" in d, faup_info(d), position_time(d), data_time(d)
+    return (hexid.upper(), adsb, "position" in d, faup_info(d), position_time(d), data_time(d),
+            d["position"].rsplit(" ", 2)[0] if "position" in d else None)
 
 
 def data_time(d):
@@ -639,6 +647,9 @@ class Bucket(TrackMinutes):
         self.fa_posac = set()   # aircraft with at least one report carrying a position
         self.posac_partial = False  # that began partway through (update to 1.0.15)
         self.decoders = set()   # decoder(s) seen feeding readsb (airspy_adsb, stream1090)
+        self.fa_data = set()    # aircraft with a report carrying an identity, altitude, speed or squawk
+        self.fa_pos_rep = 0     # position reports repeating the aircraft's previous position
+        self.diag_partial = False   # those two began partway through (update to 1.0.19)
         self._tm_init()
 
     def add_df(self, dfn, dfu):
@@ -666,7 +677,7 @@ class Bucket(TrackMinutes):
         else:
             self.rs.setdefault(hexid, False)
 
-    def add_fa(self, hexid, adsb, has_pos):
+    def add_fa(self, hexid, adsb, has_pos, has_data=False, repeat=False):
         e = self.fa.get(hexid)
         if e is None:
             self.fa[hexid] = [1, adsb]
@@ -677,6 +688,23 @@ class Bucket(TrackMinutes):
         if has_pos:
             self.fa_pos += 1
             self.fa_posac.add(hexid)
+            if repeat:
+                self.fa_pos_rep += 1
+        if has_data:
+            self.fa_data.add(hexid)
+
+    def diag_row(self):
+        """The 1.0.19 breakdown of reports and aircraft without a position."""
+        if self.posac_partial:
+            return {k: None for k in DIAG_FIELDS}
+        nopos = [(h, v[0]) for h, v in self.fa.items() if h not in self.fa_posac]
+        return {
+            "fa_reports_pos_repeat": None if self.diag_partial else self.fa_pos_rep,
+            "fa_nopos_1report": sum(1 for _, n in nopos if n == 1),
+            "fa_nopos_2to4": sum(1 for _, n in nopos if 2 <= n <= 4),
+            "fa_nopos_nonicao": sum(1 for h, _ in nopos if h.startswith("~")),
+            "fa_nopos_nodata": None if self.diag_partial else sum(1 for h, _ in nopos if h not in self.fa_data),
+        }
 
     def row(self):
         rs_adsb = sum(1 for v in self.rs.values() if v)
@@ -704,6 +732,7 @@ class Bucket(TrackMinutes):
             **self.df_row(),
             "fa_aircraft_pos": None if self.posac_partial else len(self.fa_posac),
             "decoder": ", ".join(sorted(self.decoders)),
+            **self.diag_row(),
         }
 
     def to_json(self):
@@ -714,7 +743,8 @@ class Bucket(TrackMinutes):
                      "dfn": {str(k): v for k, v in self.dfn.items()},
                      "dfu": {str(k): v for k, v in self.dfu.items()}, "df_partial": self.df_partial,
                      "fa_posac": sorted(self.fa_posac), "posac_partial": self.posac_partial,
-                     "decoders": sorted(self.decoders)},
+                     "decoders": sorted(self.decoders), "fa_data": sorted(self.fa_data),
+                     "fa_pos_rep": self.fa_pos_rep, "diag_partial": self.diag_partial},
                     **self.track_json())
 
     @classmethod
@@ -732,6 +762,9 @@ class Bucket(TrackMinutes):
             b.fa_posac = {str(h) for h in d.get("fa_posac", [])}
             b.posac_partial = bool(d.get("posac_partial", "fa_posac" not in d))
             b.decoders = {str(x) for x in d.get("decoders", [])}
+            b.fa_data = {str(h) for h in d.get("fa_data", [])}
+            b.fa_pos_rep = int(d.get("fa_pos_rep", 0))
+            b.diag_partial = bool(d.get("diag_partial", "fa_data" not in d))
             b.track_from_json(d)
             return b
         except (KeyError, TypeError, ValueError, IndexError, AttributeError):
@@ -763,6 +796,9 @@ class Bucket978(TrackMinutes):
         self.rs = {}            # hex -> sends its own ADS-B (not only rebroadcast)
         self.fa = {}            # hex -> [reports, own]
         self.fa_pos = 0
+        # used by the add_fa shared with the 1090 bucket, not reported for 978 (from 1.0.19:
+        # without them the first report carrying a position stopped faup978's reader, 1.0.15-1.0.18)
+        self.fa_posac, self.fa_data, self.fa_pos_rep = set(), set(), 0
         self._tm_init()
 
     def add_down(self, hexid, own, has_pos, errors, rssi, minute=None):
@@ -886,6 +922,7 @@ class Collector:
         self.stations = {}                      # 978: ground station -> position and recent uplinks
         self.started = time.time()
         self.feed = OrderedDict()               # hex -> latest report details, newest last
+        self.last_pos_t = {}                    # hex -> (time, text) of the newest position reported
         self.progress = {}                      # day start -> {hour boundary: day totals so far}
         self.last_event = {}
         self.stopping = False                   # a clean stop is not an outage worth marking
@@ -1178,9 +1215,15 @@ class Collector:
             del x["_km"], x["_key"]
         return {"generated": int(now), "stations": out}
 
-    def add_fa(self, now, hexid, adsb, has_pos, info=None, pos_t=None, data_t=None):
+    def add_fa(self, now, hexid, adsb, has_pos, info=None, pos_t=None, data_t=None, pos_v=None):
         with self.lock:
             self._roll(now)
+            has_data = bool(info) and any(info.values())
+            repeat = False
+            if has_pos and pos_t is not None:
+                repeat = self._repeat(hexid, pos_t, pos_v)
+                if len(self.last_pos_t) > 20000:
+                    self.last_pos_t = {h: v for h, v in self.last_pos_t.items() if v[0] > now - 3600}
 
             def where(t):
                 """The hour and day buckets covering t, or the current ones if t is unknown,
@@ -1194,7 +1237,7 @@ class Collector:
             # 00:00:02 carrying only data from 23:59:58 belongs to the day that just ended,
             # just as readsb heard that aircraft then.
             for b in where(data_t if data_t is not None else pos_t if has_pos else None)[0]:
-                b.add_fa(hexid, adsb, has_pos)
+                b.add_fa(hexid, adsb, has_pos, has_data, repeat)
             if has_pos:                         # track minutes: the minute the position was decoded
                 targets, t = where(pos_t)
                 for b in targets:
@@ -1210,6 +1253,14 @@ class Collector:
             self.feed[hexid] = e
             while len(self.feed) > 300:
                 self.feed.popitem(last=False)
+
+    def _repeat(self, hexid, pos_t, pos_v):
+        """True if this position repeats the aircraft's previous one: the same position text,
+        decoded no more than a second after it (faup's clock and ages are whole seconds)."""
+        prev = self.last_pos_t.get(hexid)
+        rep = prev is not None and pos_v is not None and pos_v == prev[1] and pos_t <= prev[0] + 1
+        self.last_pos_t[hexid] = (max(prev[0], pos_t), prev[1]) if rep else (pos_t, pos_v)
+        return rep
 
     def live_snapshot(self):
         now = time.time()
@@ -1751,10 +1802,16 @@ def faup_worker(col, override, stop, name="faup1090", finder=find_faup_cmd, pars
         col.faup_proc = proc
         col.set_up("faup", True)
         try:
+            bad = 0
             for line in proc.stdout:
-                parsed = parser(line)
-                if parsed:
-                    col.add_fa(time.time(), *parsed)
+                try:
+                    parsed = parser(line)
+                    if parsed:
+                        col.add_fa(time.time(), *parsed)
+                except Exception as e:            # skip the report, keep reading
+                    bad += 1
+                    if bad <= 3:
+                        log(f"skipped a {name} report that could not be counted: {type(e).__name__}: {e}")
                 if stop.is_set():
                     break
         finally:
@@ -2378,14 +2435,14 @@ const CFG={
   tiles:[
     {label:"Track minutes passed",color:"--s3",v:tmPassed,fmt:v=>v==null?"–":v.toFixed(1)+"%",pts:true,n:r=>r.rs_track_min,note:t=>nf(t.track_min_matched||0)+" of "+nf(t.rs_track_min||0)+" aircraft-minutes reached FlightAware"},
     {label:"Aircraft heard (readsb)",color:"--s1",v:r=>r.rs_aircraft,fmt:nf,note:t=>nf(t.rs_adsb)+" ADS-B · "+nf(t.rs_modes)+" Mode S only"},
-    {label:"Aircraft to FlightAware",color:"--s2",v:r=>r.fa_aircraft,fmt:nf,note:t=>nf(faAdsb(t))+" ADS-B · "+nf(faOther(t))+" Other"},
+    {label:"Aircraft to FlightAware",color:"--s2",v:r=>r.fa_aircraft,fmt:nf,note:t=>nf(faAdsb(t))+" ADS-B · "+nf(faOther(t))+" no position"},
     {label:"Aircraft passed",color:"--s3",v:passed,fmt:v=>v==null?"–":v.toFixed(1)+"%",pts:true,n:r=>r.rs_aircraft,note:()=>"reported ÷ heard; falls when the decoder adds noise"},
     {label:"Reports to FlightAware",color:"--s2",v:r=>r.fa_reports,fmt:nf,note:t=>nf(t.fa_reports_pos)+" with a position · "+nf(faNoPos(t))+" without"},
     {label:"Unverified replies (readsb)",color:"--ink2",v:r=>r.rs_ap_unverified,fmt:nf,note:()=>"messages not tied to a confirmed aircraft"}],
   cols:[
     ["Aircraft · readsb","t-rs",r=>nf(r.rs_aircraft)],["Aircraft · to FA","t-fa",r=>nf(r.fa_aircraft)],["Passed","t-ratio",r=>pct(r.fa_aircraft,r.rs_aircraft)],["Track passed","t-ratio",r=>pct(r.track_min_matched,r.rs_track_min)],
     ["ADS-B · readsb","t-rs",r=>nf(r.rs_adsb)],["ADS-B · to FA","t-fa",r=>nf(faAdsb(r))],["Mode S only · readsb","t-rs",r=>nf(r.rs_modes)],
-    ["Other · to FA","t-fa",r=>nf(faOther(r))],["Position msgs · readsb","t-rs",r=>nf(r.rs_positions)],["Reports · to FA","t-fa",r=>nf(r.fa_reports)],
+    ["No position · to FA","t-fa",r=>nf(faOther(r))],["Position msgs · readsb","t-rs",r=>nf(r.rs_positions)],["Reports · to FA","t-fa",r=>nf(r.fa_reports)],
     ["With position · to FA","t-fa",r=>nf(r.fa_reports_pos)],["Decoder","left",r=>r.decoder||"–","left nowrap"]],
   heats:[
     {k:"rs_aircraft",label:"Aircraft heard",v:r=>r.rs_aircraft,fmt:v=>nf(Math.round(v))+" aircraft heard"},
@@ -2397,7 +2454,7 @@ const CFG={
   charts:val=>[
     ["c-aircraft",{title:"Aircraft per hour",desc:"Unique aircraft heard by readsb, and unique aircraft in the reports sent to FlightAware",fmt:nf,
       series:[{name:"readsb",color:"--s1",values:val(r=>r.rs_aircraft)},{name:FA,color:"--s2",values:val(r=>r.fa_aircraft)}]}],
-    ["c-other",{title:"Mode S only and Other aircraft per hour",desc:"readsb: aircraft heard without ADS-B · to FlightAware: aircraft reported without a position, which FlightAware's stats page counts as Other",fmt:nf,
+    ["c-other",{title:"Mode S only and no-position aircraft per hour",desc:"readsb: aircraft heard without ADS-B · to FlightAware: aircraft reported without a position. FlightAware's stats page shows fewer as Other: it files some under MLAT or UAT and leaves some out",fmt:nf,
       series:[{name:"readsb",color:"--s1",values:val(r=>r.rs_modes)},{name:FA,color:"--s2",values:val(faOther)}]}],
     ["c-pos",{title:"Position messages decoded per hour (readsb)",desc:"ADS-B airborne and surface position messages",fmt:nf,series:[{name:"readsb",color:"--s1",values:val(r=>r.rs_positions)}]}],
     ["c-reports",{title:"Reports sent to FlightAware per hour",desc:"PiAware's summary reports; FlightAware's stats count these as positions reported",fmt:nf,series:[{name:FA,color:"--s2",values:val(r=>r.fa_reports)}]}],
@@ -2409,9 +2466,9 @@ const CFG={
     ["Track minutes sent to FlightAware",r=>r.rs_track_min>0?r.track_min_matched:null],
     ["Aircraft reported",r=>r.fa_aircraft],
     ["ADS-B aircraft reported",r=>r.fa_aircraft_pos],
-    ["Other aircraft reported",r=>r.fa_aircraft_pos!=null?r.fa_aircraft-r.fa_aircraft_pos:null],
+    ["Aircraft reported without a position",r=>r.fa_aircraft_pos!=null?r.fa_aircraft-r.fa_aircraft_pos:null],
     ["Position reports",r=>r.fa_reports_pos],
-    ["Other reports",faNoPos],
+    ["Reports without a position",faNoPos],
     ["All reports",r=>r.fa_reports],
     ["readsb"],
     ["Verified messages",r=>vmsg(r)],
@@ -2425,16 +2482,16 @@ const CFG={
     ["Mode S aircraft used for MLAT",null,"modes_used"],
     ["Nearby receivers in MLAT sync",null,"avg"]],
   peerGroups:pair=>[pair("Decoder",r=>r.decoder,false,true),pair("Aircraft to FA",r=>r.fa_aircraft,true),pair("Track min to FA",r=>r.track_min_matched||0,true),
-    pair("Position reports",r=>r.fa_reports_pos,true),pair("Other reports",faNoPos,true),pair("Other aircraft to FA",faOther,true),
+    pair("Position reports",r=>r.fa_reports_pos,true),pair("Reports without a position",faNoPos,true),pair("No-position aircraft to FA",faOther,true),
     pair("Verified messages",r=>vmsg(r),true),pair("Mode S only heard",r=>r.rs_modes,true),pair("Unverified replies",r=>r.rs_ap_unverified,false)],
   peerCharts:pair=>[
     ["c-p1",{title:"Aircraft reported to FlightAware",desc:"Unique aircraft per hour in each site's reports",fmt:nf,diff:"pct",series:pair(r=>r.fa_aircraft)}],
     ["c-p2",{title:"Track minutes sent to FlightAware",desc:"Aircraft-minutes per hour with a position each site sent to FlightAware",fmt:nf,diff:"pct",series:pair(r=>r.rs_track_min>0?r.track_min_matched:null)}],
-    ["c-p3",{title:"Position reports sent to FlightAware",desc:"Reports per hour that carried a position; FlightAware's stats page counts these as ADS-B positions",fmt:nf,diff:"pct",series:pair(r=>r.fa_reports_pos)}],
-    ["c-p7",{title:"Other reports sent to FlightAware",desc:"Reports per hour without a position (altitude, identity, speed and the like); FlightAware's stats page counts these as Other positions",fmt:nf,diff:"pct",series:pair(faNoPos)}],
+    ["c-p3",{title:"Position reports sent to FlightAware",desc:"Reports per hour that carried a position; FlightAware's ADS-B positions run about 1% lower",fmt:nf,diff:"pct",series:pair(r=>r.fa_reports_pos)}],
+    ["c-p7",{title:"Reports without a position sent to FlightAware",desc:"Reports per hour without a position (altitude, identity, speed and the like); FlightAware's Other positions run a few percent higher",fmt:nf,diff:"pct",series:pair(faNoPos)}],
     ["c-p5",{title:"ADS-B aircraft heard (readsb)",desc:"Unique ADS-B addresses per hour; compare with Aircraft reported above",fmt:nf,diff:"abs",series:pair(r=>r.rs_adsb)}],
     ["c-p8",{title:"Mode S only aircraft heard (readsb)",desc:"Unique aircraft per hour heard without ADS-B: radar replies and all-call replies only",fmt:nf,diff:"abs",series:pair(r=>r.rs_modes)}],
-    ["c-p9",{title:"Other aircraft reported to FlightAware",desc:"Aircraft per hour reported without a position, which FlightAware's stats page counts as Other",fmt:nf,diff:"abs",series:pair(faOther)}],
+    ["c-p9",{title:"Aircraft reported without a position",desc:"Aircraft per hour reported without a position; FlightAware's Other is lower: it files some under MLAT or UAT and leaves some out",fmt:nf,diff:"abs",series:pair(faOther)}],
     ["c-p4",{title:"Position messages decoded (readsb)",desc:"ADS-B position messages per hour; the cleanest measure of what each decoder gets from the same antenna",fmt:nf,diff:"pct",series:pair(r=>r.rs_positions)}],
     ["c-p6",{title:"Unverified replies",desc:"Messages not tied to a confirmed aircraft, per hour",fmt:nf,diff:"pct",series:pair(r=>r.rs_ap_unverified)}]],
  },
@@ -2797,7 +2854,7 @@ function renderCompare(){
     }
   }
   $("compare-foot").textContent=(p?"Effect = (1 + test gap) ÷ (1 + baseline gap) − 1: how much "+A+" moved against "+B+" between the two periods. ":"")
-    +"Sums cover whole UTC days; MLAT rows average the hourly readings."+(missing[0]?" A dash means the figure wasn't recorded on every picked day: counts by type start with fa-funnel 1.0.3, and the ADS-B and Other aircraft split with 1.0.15.":"");
+    +"Sums cover whole UTC days; MLAT rows average the hourly readings."+(missing[0]?" A dash means the figure wasn't recorded on every picked day: counts by type start with fa-funnel 1.0.3, and the ADS-B and no-position aircraft split with 1.0.15.":"");
 }
 
 /* ---------- copy a table as Markdown ---------- */
@@ -2904,8 +2961,9 @@ function dfv(r,d,unv){
   if(d==="all"){let n=0;for(const k of DFKEYS)n+=r["rs_df"+(k==="other"?"_other":k)+(unv?"_unv":"")]||0;return n;}
   const v=r["rs_df"+(d==="other"?"_other":d)+(unv?"_unv":"")];return v==null?null:v;
 }
-// From 1.0.15, as on FlightAware's stats page: an aircraft is ADS-B once a report carried its
-// position, and Other if none did. Rows recorded earlier only have the old split (any ADS-B data).
+// From 1.0.15: an aircraft is ADS-B once a report carried its position (FlightAware's stats page
+// shows nearly the same count), and has no position if none did; FlightAware's Other is lower than
+// that (1.0.19 records why). Rows recorded earlier only have the old split (any ADS-B data).
 function faAdsb(r){return r.fa_aircraft_pos!=null?r.fa_aircraft_pos:r.fa_adsb;}
 function faOther(r){return r.fa_aircraft_pos!=null?r.fa_aircraft-r.fa_aircraft_pos:r.fa_other;}
 function faNoPos(r){return r.fa_reports==null||r.fa_reports_pos==null?null:r.fa_reports-r.fa_reports_pos;}
@@ -3487,6 +3545,7 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
         timer = threading.Timer(secs, p.terminate)
         timer.start()
         lines, addrtypes, sources, ac, maybe_other, with_pos, pos_lines = 0, Counter(), Counter(), {}, {}, set(), 0
+        n_rep, with_data, last_pos, repeats = Counter(), set(), {}, 0
         for line in p.stdout:
             x = parse_faup(line)
             if not x:
@@ -3501,9 +3560,19 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
                     sources[parts[2]] += 1
             hexid, adsb = x[0], x[1]
             ac[hexid] = ac.get(hexid, False) or adsb
+            n_rep[hexid] += 1
+            if x[3] and any(x[3].values()):
+                with_data.add(hexid)
             if x[2]:
                 with_pos.add(hexid)
                 pos_lines += 1
+                if x[4] is not None:            # the same test as the service's (Collector._repeat)
+                    prev = last_pos.get(hexid)
+                    if prev is not None and x[6] is not None and x[6] == prev[1] and x[4] <= prev[0] + 1:
+                        repeats += 1
+                        last_pos[hexid] = (max(prev[0], x[4]), prev[1])
+                    else:
+                        last_pos[hexid] = (x[4], x[6])
             kept = maybe_other.setdefault(hexid, [])
             if len(kept) < 2:
                 kept.append(line.strip())
@@ -3511,6 +3580,7 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
         p.wait()
         samples = [ln for h, kept in maybe_other.items() if h not in with_pos for ln in kept][:6]
         out["fa"] = (lines, addrtypes, sources, ac, samples, with_pos, pos_lines)
+        out["fa_more"] = (n_rep, with_data, repeats)
 
     print(f"fa-funnel {VERSION}: watching readsb ({host}:{port}) and a faup1090 copy for {secs} seconds...", flush=True)
     threads = [threading.Thread(target=rs), threading.Thread(target=fa)]
@@ -3591,9 +3661,20 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
     elif "fa" in out:
         lines, addrtypes, sources, ac, samples, with_pos, pos_lines = out["fa"]
         npos = sum(1 for h in ac if h in with_pos)
+        n_rep, with_data, repeats = out.get("fa_more", (Counter(), set(), 0))
         print(f"  reports: {lines:,} ({pos_lines:,} with a position, {lines - pos_lines:,} without)")
-        print(f"  aircraft: {len(ac):,} ({npos:,} with a position, {len(ac) - npos:,} without;"
-              f" FlightAware's stats page counts these as ADS-B and Other)")
+        if pos_lines:
+            print(f"    with a position that repeats the aircraft's previous one: {repeats:,}"
+                  f" ({100 * repeats / pos_lines:.1f}% of those with a position)")
+        print(f"  aircraft: {len(ac):,} ({npos:,} with a position, {len(ac) - npos:,} without)")
+        nopos = [h for h in ac if h not in with_pos]
+        if nopos:
+            print(f"    without a position: {sum(1 for h in nopos if n_rep[h] == 1):,} with 1 report,"
+                  f" {sum(1 for h in nopos if 2 <= n_rep[h] <= 4):,} with 2-4,"
+                  f" {sum(1 for h in nopos if h.startswith('~')):,} non-ICAO,"
+                  f" {sum(1 for h in nopos if h not in with_data):,} with no identity, altitude, speed or squawk")
+        print("    FlightAware's stats page shows nearly the same ADS-B aircraft as those with a position;"
+              " its Other is lower than those without (see the guide)")
         show("addrtype field:", addrtypes, lines)
         show("source letters on data fields:", sources)
         if "rs" in out:
