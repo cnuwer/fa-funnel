@@ -64,7 +64,7 @@ import time
 import traceback
 from collections import Counter, OrderedDict, deque
 
-VERSION = "1.0.22"                               # shown on the page, in the log and by --version
+VERSION = "1.0.23"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -194,11 +194,15 @@ class FaupRules:
       after its last accepted message (300 s once reliable), and its counts start again.
 
     faup1090 also repairs some one-bit errors; that isn't replayed, so a damaged message counts
-    as rejected here. readsb usually forwards messages already repaired, so this matters little."""
+    as rejected here. readsb usually forwards messages already repaired, so this matters little.
+
+    With zero_iid, every clean DF11 is treated as if its interrogator code were 0, as when a
+    decoder passes radar-triggered DF11s on with the code zeroed: a what-if for --check."""
     FILTER_TTL, UNRELIABLE_TTL, TTL = 60, 60, 300
     REL_DF17, REL_DF11, REL_ANY = 2, 3, 5
 
-    def __init__(self):
+    def __init__(self, zero_iid=False):
+        self.zero_iid = zero_iid
         self.cur, self.old, self.flip = set(), set(), None
         self.rec = {}                   # address -> [last accepted, messages, clean code-0 DF11, clean DF17, reliable]
         self.learned, self.reliable = set(), set()
@@ -250,7 +254,7 @@ class FaupRules:
             if syn & 0xFFFF80:
                 return
             a = "%02X%02X%02X" % (msg[1], msg[2], msg[3])
-            if syn == 0:
+            if syn == 0 or self.zero_iid:
                 self.cur.add(a)
                 self.learned.add(a)
                 self._accept(a, now, df11_acq=True)
@@ -3578,7 +3582,7 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
         es_addr = Counter()                     # DF17/DF18 addresses and how often each was heard
         df11_code = {}                          # address -> [interrogator 0, other interrogator]
         heard = {}                              # counted aircraft -> [first, last] time heard
-        reader, dec, rules = BeastReader(), RsDecoder(), FaupRules()
+        reader, dec, rules, zrules = BeastReader(), RsDecoder(), FaupRules(), FaupRules(zero_iid=True)
         end = time.time() + secs
         while time.time() < end:
             try:
@@ -3599,6 +3603,7 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
                 df = msg[0] >> 3
                 frames["DF%d" % df] += 1
                 rules.feed(msg, now)
+                zrules.feed(msg, now)
                 if df in (17, 18) and len(msg) == 14 and not (df == 18 and msg[0] & 7 == 4):
                     h = "%02X%02X%02X" % (msg[1], msg[2], msg[3])
                     es_addr[("~" + h) if df == 18 and msg[0] & 7 in (1, 3, 5) else h] += 1
@@ -3623,6 +3628,7 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
         out["rs"] = (frames, unv, df11, df11_addr, ac, es_addr)
         out["rs_more"] = (df11_code, heard)
         out["rules"] = rules
+        out["zrules"] = zrules
 
     def fa():
         cmd = shlex.split(faup_override) if faup_override else find_faup_cmd()
@@ -3787,11 +3793,11 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
         else:
             print("  every aircraft reported had a position")
     if "rs" in out and "fa" in out and out.get("rules"):
-        report_unreported(out["rs"][4], out["fa"][3], out["rules"])
+        report_unreported(out["rs"][4], out["fa"][3], out["rules"], out.get("zrules"))
     print()
 
 
-def report_unreported(rs_ac, fa_ac, rules):
+def report_unreported(rs_ac, fa_ac, rules, zrules=None):
     """Sort the aircraft readsb counted by why faup1090 did or didn't report them, using the
     replay of faup1090's own rules (FaupRules)."""
     print()
@@ -3806,13 +3812,29 @@ def report_unreported(rs_ac, fa_ac, rules):
         ("    learned, never reliable", lambda h: h not in fa_ac and h in rules.learned and h not in rules.reliable),
         ("    reliable, still not reported", lambda h: h not in fa_ac and h in rules.reliable),
     ]
+    if zrules:      # the same rules again, with every clean DF11 taken as code 0
+        base = lambda h: h not in fa_ac and h not in rules.reliable    # never learned, or never reliable
+        rows += [
+            ("  with radar-triggered DF11s passed", None),
+            ("  on as code 0, those never learned", None),
+            ("  or never reliable would be:", None),
+            ("    reliable, so reported", lambda h: base(h) and h in zrules.reliable),
+            ("    learned, still not reliable", lambda h: base(h) and h in zrules.learned and h not in zrules.reliable),
+            ("    still never learned", lambda h: base(h) and h not in zrules.learned),
+        ]
     for name, test in rows:
+        if test is None:
+            print(f"    {name}")
+            continue
         print(f"    {name:<34}" + "".join(f"{sum(1 for h in hs if test(h)):>{w},}" for (_, hs), w in zip(groups, (10, 14))))
     print("    never learned = no clean ADS-B message and no clean DF11 with interrogator code 0, the only")
     print("      messages faup1090 learns a new address from; its other replies were rejected")
     print("    learned, never reliable = fewer than 2 clean ADS-B, 3 clean code-0 DF11 or 5 accepted messages")
     print("      before faup1090 forgot it (60 s after its last accepted message)")
     print("    reliable, still not reported = not explained by these rules (the replay's limits; see the guide)")
+    if zrules:
+        print("    with radar-triggered DF11s passed on as code 0 = a what-if: the same rules replayed with every")
+        print("      clean DF11 taken as code 0, as a decoder that zeroes the interrogator code passes them on")
     for label, test in (("never learned", lambda h: h not in rules.learned),
                         ("learned, never reliable", lambda h: h in rules.learned and h not in rules.reliable)):
         ex = sorted((h for h in rs_ac if h not in fa_ac and test(h)),
@@ -3823,7 +3845,8 @@ def report_unreported(rs_ac, fa_ac, rules):
                 rj = rules.rejected.get(h, Counter())
                 parts = [f"{n} accepted"] if (n := rules.accepted[h]) else []
                 parts += [f"{n} rejected {why}" for why, n in rj.most_common(6)]
-                print(f"      {h}  " + ", ".join(parts or ["no messages faup1090 could use"]))
+                tail = " (reported if codes were zeroed)" if zrules and h in zrules.reliable else ""
+                print(f"      {h}  " + ", ".join(parts or ["no messages faup1090 could use"]) + tail)
     extra = [h for h in fa_ac if h not in rs_ac]
     if extra:
         print(f"    reported by faup1090 but not counted by readsb's side here: {len(extra):,}")
