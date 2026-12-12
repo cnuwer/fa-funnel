@@ -69,7 +69,7 @@ import traceback
 from array import array
 from collections import Counter, OrderedDict, deque
 
-VERSION = "1.0.26"                               # shown on the page, in the log and by --version
+VERSION = "1.0.27"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -3654,8 +3654,9 @@ function render(){
   const more=$("notes-more");more.textContent="";
   if(inRange.length>10){const b=h("button",null,ALLNOTES?"Show the latest 10":"Show all "+nf(inRange.length),more);b.type="button";b.addEventListener("click",()=>{ALLNOTES=!ALLNOTES;render();});}
   const st=$("status");st.textContent=(DATA.version?"fa-funnel "+DATA.version+" · ":"")+"Updated "+utc(DATA.generated).toISOString().slice(11,19)+" UTC · download ";
-  const l1=h("a",null,cfg.csv+"hourly.csv",st);l1.href=cfg.csv+"hourly.csv";st.appendChild(document.createTextNode(", "));
-  const l2=h("a",null,cfg.csv+"daily.csv",st);l2.href=cfg.csv+"daily.csv";
+  const pre=(String(DATA.site||"").replace(/[^A-Za-z0-9._-]+/g,"-").replace(/^[-.]+|[-.]+$/g,"")||"fa-funnel")+"-";
+  const l1=h("a",null,pre+cfg.csv+"hourly.csv",st);l1.href=cfg.csv+"hourly.csv";l1.download=pre+cfg.csv+"hourly.csv";st.appendChild(document.createTextNode(", "));
+  const l2=h("a",null,pre+cfg.csv+"daily.csv",st);l2.href=cfg.csv+"daily.csv";l2.download=pre+cfg.csv+"daily.csv";
   mdButtons();
 }
 function renderMlat(xs,rows,base){
@@ -3870,13 +3871,23 @@ class AirspyStats:
         return out
 
 
+def csv_download_name(site, name):
+    """The name a CSV download is saved under: the site name (the hostname unless --name
+    sets one) as a prefix, so files from two receivers don't collide, e.g. skyspy-hourly.csv.
+    The files on disk and their URLs keep their plain names."""
+    prefix = re.sub(r"[^A-Za-z0-9._-]+", "-", site or "").strip("-.") or "fa-funnel"
+    return f"{prefix}-{name}"
+
+
 def make_handler(col, state_dir, col978=None, mlog=None, airspy=None):
     class Handler(BaseHTTPRequestHandler):
-        def _send(self, code, ctype, body, shared=False):
+        def _send(self, code, ctype, body, shared=False, filename=None):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if filename:                        # the name a browser saves the file under
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             if shared:                          # read-only data another fa-funnel page may compare against
                 self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
@@ -3915,7 +3926,8 @@ def make_handler(col, state_dir, col978=None, mlog=None, airspy=None):
                     fields = (FIELDS_978 if path.startswith("/uat_") else
                               MLAT_FIELDS if path == "/mlat.csv" else FIELDS)
                     body = (",".join(fields) + "\n").encode()
-                self._send(200, "text/csv; charset=utf-8", body)
+                self._send(200, "text/csv; charset=utf-8", body,
+                           filename=csv_download_name(col.site, path[1:]))
             else:
                 self._send(404, "text/plain", b"not found\n")
 
