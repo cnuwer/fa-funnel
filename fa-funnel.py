@@ -70,7 +70,7 @@ import traceback
 from array import array
 from collections import Counter, OrderedDict, deque
 
-VERSION = "1.0.29"                               # shown on the page, in the log and by --version
+VERSION = "1.0.30"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -3942,14 +3942,22 @@ class AirspyHealth:
     """airspy_stats's JSON file (airspy_stats -j), written from the counters of the custom
     Airspy R2 firmware (github.com/cnuwer/airspy-r2-firmware-patches): blocks of samples
     lost, corrupted or at risk inside the receiver, the tuner overload gauge, ADC and DMA
-    errors, and the watchdog. Receivers without that firmware simply have no file, and the
-    page shows nothing for it."""
+    errors, and the watchdog.
 
-    def __init__(self, path):
+    Checked on every read, so the page follows changes within seconds: nothing is shown
+    unless an airspy_stats process is running (where other users' processes can be seen)
+    and the file lists at least one Airspy that answers the counters request. A receiver
+    with stock firmware has no file, or one that marks its Airspy "custom_firmware": false
+    (airspy_stats -j keeps running on stock firmware and picks the counters up once the
+    custom firmware is flashed); either way the page shows nothing for it."""
+    PROCESS = "airspy_stats"
+
+    def __init__(self, path, proc="/proc"):
         self.path = path
+        self.proc = proc
         self.cache = (0.0, None)
         self.warned = False
-        self.seen = False
+        self.state = None                       # last logged reason for showing or hiding
 
     def read(self):
         now = time.time()
@@ -3962,22 +3970,35 @@ class AirspyHealth:
                 d = json.load(f)
             if (isinstance(d, dict) and d.get("format") == 1
                     and isinstance(d.get("devices"), list)):
-                out = {"age": max(0, int(now - mtime)), "interval_s": d.get("interval_s"),
-                       "devices": [x for x in d["devices"] if isinstance(x, dict)]}
-                if not self.seen:
-                    log(f"reading Airspy firmware counters from {self.path}")
-                    self.seen = True
+                devs = [x for x in d["devices"]
+                        if isinstance(x, dict) and x.get("custom_firmware", True) is not False]
+                names = running_names(self.proc)
+                if names is not None and self.PROCESS not in names:
+                    self.note("airspy_stats is not running; Airspy health hidden")
+                elif not devs:
+                    self.note("no Airspy with the custom firmware; Airspy health hidden")
+                else:
+                    out = {"age": max(0, int(now - mtime)), "interval_s": d.get("interval_s"),
+                           "devices": devs}
+                    self.note(f"reading Airspy firmware counters from {self.path}")
             elif not self.warned:
                 log(f"{self.path} is not an airspy_stats file of a known format; no health card")
                 self.warned = True
         except FileNotFoundError:
-            pass                                # no custom firmware or no airspy_stats: no card
+            self.note(None)                     # no airspy_stats file: nothing to say or show
         except (OSError, ValueError) as e:
             if not self.warned:
                 log(f"cannot read {self.path} ({e}); no health card")
                 self.warned = True
         self.cache = (now, out)
         return out
+
+    def note(self, text):
+        """Log when the card starts or stops showing, once per change."""
+        if text != self.state:
+            if text:
+                log(text)
+            self.state = text
 
 
 def make_handler(col, state_dir, col978=None, mlog=None, airspy=None, health=None):
