@@ -39,7 +39,10 @@ restarts, in events.csv. Both appear on the hourly charts. With --peer
 http://otherbox:8091 the page also compares this site with another fa-funnel;
 data.json and live.json allow that cross-site read.
 
-`fa-funnel --check 60` checks the 1090 inputs without touching the running service.
+`fa-funnel --check 60` checks the 1090 inputs without touching the running service,
+replays faup1090's and stream1090's acceptance rules on the messages readsb received, and
+compares the replies' altitudes and identity codes with each aircraft's own. `--capture` records
+readsb's output; `--compare` matches two receivers' captures frame by frame.
 `fa-funnel --version` prints the version; the page shows it at the top and bottom, and
 the service records "fa-funnel updated to <version>" as an event when a new version starts.
 
@@ -47,6 +50,7 @@ Standard library only; Python 3.8+. Not affiliated with or endorsed by FlightAwa
 """
 
 import argparse
+import bisect
 import csv
 import datetime
 import json
@@ -62,9 +66,10 @@ import sys
 import threading
 import time
 import traceback
+from array import array
 from collections import Counter, OrderedDict, deque
 
-VERSION = "1.0.23"                               # shown on the page, in the log and by --version
+VERSION = "1.0.26"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -269,6 +274,402 @@ class FaupRules:
                 self._accept(a, now)
             else:
                 self._reject(a, "DF%d reply" % df)
+
+
+class S1090Rules:
+    """A replay, for --check, of the checks stream1090 applies before it passes a message on
+    (github.com/mgrone/stream1090 at commit cba1556, include/DemodCore.hpp and ICAOCache.hpp).
+    Fed the messages another decoder delivered, it shows what share of each kind stream1090
+    would have passed on had it decoded exactly the same messages. On a receiver already
+    running stream1090 it tells nothing, since those messages have passed the checks once.
+
+    - Addresses live in a 65,536-slot table keyed by their low 16 bits; a new address in an
+      occupied slot replaces the old one. An entry stays active for 10 s after it was last seen
+      and trusted for 30 s after it last earned trust; a ticker visits each entry once a second.
+    - A new address enters untrusted from a clean ADS-B message or DF11, and becomes trusted on
+      a second sighting: within 30 s for ADS-B and code-0 DF11s, within 2 s for a DF11 with a
+      radar's interrogator code (the frame that confirms it is held back too).
+    - An address/parity reply (DF0/4/5/16/20/21) needs an active, trusted entry for its address.
+      DF0/4/16/20 must then carry an altitude within 2,000 ft of the aircraft's last one, and
+      DF5/21 the identity code of the aircraft's previous identity reply. A reply failing that
+      still passes if the identical frame arrives again 100 us to 2 s later.
+
+    Not replayed: stream1090's repairs of damaged frames and its 30 us duplicate window. Timing
+    comes from the receiver's 12 MHz timestamps when they track the clock, else arrival time."""
+    TTL_ACTIVE, TTL_TRUSTED = 10, 30            # ticker visits (seconds)
+    TRUST_MAX, DF11_MAX, REJECT_MAX, MIN_GAP = 30_000_000, 2_000_000, 2_000_000, 100   # microseconds
+    ALT_DELTA = 2000
+    AP_SHORT, AP_LONG = (0, 4, 5), (16, 20, 21)
+    PASS, REPEAT = "would pass", "would pass (exact repeat)"
+    NOT_ACTIVE, NOT_TRUSTED = "address not active", "not trusted"
+    ALT_FIRST, ALT_JUMP, ALT_BAD = "first altitude reply", "altitude more than 2,000 ft off", "altitude not decodable"
+    SQ_NEW, SQ_DIFF, SQ_ZERO = "first or new identity code", "identity differs from confirmed", "identity code field 0"
+    HELD_FIRST, HELD_CONFIRM, UNPAIRED = "held: first sighting", "held: confirming reply", "no second reply within 2 s"
+    SCREEN, BAD_CRC = "address or type screened out", "bad checksum"
+    VALUE_CHECK = (ALT_FIRST, ALT_JUMP, ALT_BAD, SQ_NEW, SQ_DIFF, SQ_ZERO)
+
+    def __init__(self):
+        self.tab = {}                   # slot -> [icao with CA, seen tick, trusted tick, squawk, squawk_cnt, alt25, alt_cnt]
+        self.trust_c = [None] * 512     # direct-mapped candidate tables, as in ICAOCache
+        self.df11_c = [None] * 256
+        self.rej_c = [None] * 2048
+        self.collisions = 0
+        self.trusted_ever = set()       # 24-bit addresses that were trusted at some point
+        self.df11 = {}                  # address -> [code-0 count, other-code count, last time, closest gap]
+        self.base = None                # (timestamp seconds, arrival time) the timestamps are anchored to
+        self.reanchors, self.ts_used, self.arrival_used = 0, 0, 0
+
+    # ---- timing
+    def clock(self, ts, now):
+        """Seconds for this message: the receiver's 12 MHz timestamp, kept anchored to arrival time."""
+        if ts and self.reanchors <= 20:
+            t = ts / 12e6
+            if self.base is None or abs(self.base[1] + t - self.base[0] - now) > 2.0:
+                if self.base is not None:
+                    self.reanchors += 1
+                self.base = (t, now)
+            self.ts_used += 1
+            return self.base[1] + t - self.base[0]
+        self.arrival_used += 1
+        return now
+
+    # ---- the address table
+    def _slot(self, key, tick):
+        e = self.tab.get(key)
+        if e is not None and (e[1] is None or tick - e[1] > self.TTL_ACTIVE):
+            del self.tab[key]           # the ticker found it expired and reset it
+            return None
+        return e
+
+    def _find(self, addr, tick):
+        e = self._slot(addr & 0xFFFF, tick)
+        return e if e is not None and e[0] & 0xFFFFFF == addr else None
+
+    def _find_ca(self, icao_ca, tick):
+        e = self._slot(icao_ca & 0xFFFF, tick)
+        return e if e is not None and e[0] == icao_ca else None
+
+    def _insert(self, icao_ca, tick):
+        key = icao_ca & 0xFFFF
+        e = self._slot(key, tick)
+        if e is not None and e[0] & 0xFFFFFF == icao_ca & 0xFFFFFF:
+            e[0] = icao_ca              # only the capability changed; keep the aircraft's state
+            return e
+        if e is not None:
+            self.collisions += 1
+        e = self.tab[key] = [icao_ca, None, None, 0, 0, None, 0]
+        return e
+
+    def _alive(self, e, tick):
+        return e[1] is not None and tick - e[1] < self.TTL_ACTIVE
+
+    def _trusted(self, e, tick):
+        return self._alive(e, tick) and e[2] is not None and tick - e[2] < self.TTL_TRUSTED
+
+    def _seen(self, e, tick):
+        e[1] = tick
+
+    def _trust(self, e, tick):
+        e[1] = e[2] = tick
+        self.trusted_ever.add(e[0] & 0xFFFFFF)
+
+    # ---- second-sighting tables
+    @staticmethod
+    def _hash32(v):
+        return (v * 0x9E3779B1) & 0xFFFFFFFF
+
+    def _confirm(self, table, idx, icao_ca, us, max_us):
+        c = table[idx]
+        if c is not None and c[0] == icao_ca:
+            age = us - c[1]
+            if self.MIN_GAP <= age <= max_us:
+                table[idx] = None
+                return True
+            if age < self.MIN_GAP:
+                return False
+        table[idx] = (icao_ca, us)
+        return False
+
+    def _confirm_rejected(self, addr, msg, us):
+        bits = 8 * len(msg)
+        v = int.from_bytes(msg, "big")
+        high, low = v >> 64, v & 0xFFFFFFFFFFFFFFFF
+        mixed = low ^ ((high * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF) ^ ((addr * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF)
+        idx = mixed & 2047
+        c = self.rej_c[idx]
+        if c is not None and c[0] == bits and c[1] == addr and c[2] == v:
+            age = us - c[3]
+            if self.MIN_GAP <= age <= self.REJECT_MAX:
+                self.rej_c[idx] = (bits, addr, v, us)
+                return True
+            if age < self.MIN_GAP:
+                return False
+        self.rej_c[idx] = (bits, addr, v, us)
+        return False
+
+    # ---- value checks
+    @staticmethod
+    def altitude(bits):
+        """ModeS::decodeAltitude: feet from the 13-bit AC field, or None (metric, or invalid Gillham)."""
+        if bits & 0x0040:
+            return None
+        if bits & 0x0010:
+            return ((bits & 0xF) | (((bits >> 5) & 1) << 4) | (((bits >> 7) & 0x3F) << 5)) * 25 - 1000
+        m = 0
+        for bit, val in ((0x1000, 0x0010), (0x0800, 0x1000), (0x0400, 0x0020), (0x0200, 0x2000),
+                         (0x0100, 0x0040), (0x0080, 0x4000), (0x0020, 0x0100), (0x0010, 0x0001),
+                         (0x0008, 0x0200), (0x0004, 0x0002), (0x0002, 0x0400), (0x0001, 0x0004)):
+            if bits & bit:
+                m |= val
+        if m & 0x8889 or not m & 0x00F0:
+            return None
+        one = 0
+        for bit, x in ((0x0010, 7), (0x0020, 3), (0x0040, 1)):
+            if m & bit:
+                one ^= x
+        if one & 5 == 5:
+            one ^= 2
+        if one > 5:
+            return None
+        five = 0
+        for bit, x in ((0x0002, 0xFF), (0x0004, 0x7F), (0x1000, 0x3F), (0x2000, 0x1F),
+                       (0x4000, 0x0F), (0x0100, 0x07), (0x0200, 0x03), (0x0400, 0x01)):
+            if m & bit:
+                five ^= x
+        if five & 1:
+            one = 6 - one
+        hundreds = five * 5 + one - 13
+        return None if hundreds < -12 else hundreds * 100
+
+    def _check_alt(self, e, alt):
+        """ICAOTable::checkAltitude; None when it passes, else the reason."""
+        if e[5] is None:
+            e[5] = int(alt / 25)
+            return self.ALT_FIRST
+        if abs(e[5] * 25 - alt) <= self.ALT_DELTA:
+            e[5], e[6] = int(alt / 25), 1
+            return None
+        if e[6] == 0:
+            e[5] = int(alt / 25)
+        else:
+            e[6] = 0
+        return self.ALT_JUMP
+
+    def _check_squawk(self, e, sq):
+        """ICAOTable::checkSquawk; None when it passes, else the reason."""
+        if sq == 0:
+            return self.SQ_ZERO
+        if e[3] == sq:
+            e[4] = 1
+            return None
+        if e[4] == 0:
+            e[3] = sq
+            return self.SQ_NEW
+        e[4] = 0
+        return self.SQ_DIFF
+
+    @staticmethod
+    def check_icao(a):
+        """Plausibility::checkICAO: coarse ranges of allocated addresses."""
+        f = a >> 20
+        if f in (0x1, 0x3, 0x7, 0xA):
+            return True
+        return {0x0: 0x004000 <= a <= 0x0DFFFF, 0x2: a <= 0x20FFFF, 0x4: a <= 0x4DFFFF, 0x5: a <= 0x51FFFF,
+                0x6: a <= 0x60FFFF or 0x680000 <= a <= 0x68FFFF, 0x8: a <= 0x8AFFFF, 0x9: a <= 0x90FFFF,
+                0xC: a <= 0xC3FFFF or 0xC80000 <= a <= 0xC9FFFF, 0xE: a <= 0xE9FFFF}.get(f, False)
+
+    # ---- one message
+    def feed(self, msg, ts, now):
+        """Replay one message; returns what stream1090 would do with it (None if not applicable)."""
+        t = self.last_t = self.clock(ts, now)
+        tick, us = int(t), int(t * 1e6)
+        df, n = msg[0] >> 3, len(msg)
+        if df in (17, 18) and n == 14:
+            if crc24(msg[:11]) != int.from_bytes(msg[11:14], "big"):
+                return None
+            addr = int.from_bytes(msg[1:4], "big")
+            if addr == 0:
+                return None
+            icao_ca = ((msg[0] & 7) << 24) | addr
+            e = self._find_ca(icao_ca, tick)
+            if e is not None and self._trusted(e, tick):
+                self._trust(e, tick)
+                return self.PASS
+            if e is None:
+                if not self.check_icao(addr):
+                    return self.SCREEN
+                if df == 17 and (1 <= msg[0] & 7 <= 3 or 23 <= msg[4] >> 3 <= 27):
+                    return self.SCREEN
+            ok = self._confirm(self.trust_c, self._hash32(icao_ca) >> 23, icao_ca, us, self.TRUST_MAX)
+            e = e if e is not None else self._insert(icao_ca, tick)
+            if ok:
+                self._trust(e, tick)
+                return self.PASS
+            self._seen(e, tick)
+            return self.HELD_FIRST
+        if df == 11 and n == 7:
+            syn = crc24(msg[:4]) ^ int.from_bytes(msg[4:7], "big")
+            addr = int.from_bytes(msg[1:4], "big")
+            if addr == 0:
+                return None
+            icao_ca = ((msg[0] & 7) << 24) | addr
+            if syn < 80:
+                d = self.df11.get(addr)
+                if d is None:
+                    d = self.df11[addr] = [0, 0, None, None]
+                d[syn != 0] += 1
+                if d[2] is not None:
+                    gap = t - d[2]
+                    if d[3] is None or gap < d[3]:
+                        d[3] = gap
+                d[2] = t
+            e = self._find_ca(icao_ca, tick)
+            if syn == 0:
+                if e is not None and self._trusted(e, tick):
+                    self._trust(e, tick)
+                    return self.PASS
+                if self._confirm(self.trust_c, self._hash32(icao_ca) >> 23, icao_ca, us, self.TRUST_MAX):
+                    if e is None and not self.check_icao(addr):
+                        return self.SCREEN
+                    e = e if e is not None else self._insert(icao_ca, tick)
+                    self._trust(e, tick)
+                    return self.PASS
+                if e is not None:
+                    self._seen(e, tick)
+                elif self._find(addr, tick) is None:
+                    if not self.check_icao(addr):
+                        return self.SCREEN
+                    self._seen(self._insert(icao_ca, tick), tick)
+                return self.HELD_FIRST
+            if syn < 80:
+                if e is None or not self._trusted(e, tick):
+                    if not self._confirm(self.df11_c, self._hash32(icao_ca) >> 24, icao_ca, us, self.DF11_MAX):
+                        return self.UNPAIRED
+                    if e is None and not self.check_icao(addr):
+                        return self.SCREEN
+                    e = e if e is not None else self._insert(icao_ca, tick)
+                    self._trust(e, tick)
+                    return self.HELD_CONFIRM
+                self._trust(e, tick)
+                return self.PASS
+            if e is not None and self._trusted(e, tick):
+                self._trust(e, tick)
+                return self.PASS
+            return self.BAD_CRC
+        if (df in self.AP_SHORT and n == 7) or (df in self.AP_LONG and n == 14):
+            k = n - 3
+            addr = crc24(msg[:k]) ^ int.from_bytes(msg[k:], "big")
+            if addr == 0:
+                return None
+            e = self._find(addr, tick)
+            if e is None or not self._alive(e, tick):
+                return self.NOT_ACTIVE
+            if not self._trusted(e, tick):
+                return self.NOT_TRUSTED
+            field = ((msg[2] & 0x1F) << 8) | msg[3]
+            if df in (5, 21):
+                why = self._check_squawk(e, field)
+            else:
+                alt = self.altitude(field)
+                why = self.ALT_BAD if alt is None else self._check_alt(e, alt)
+            verdict = self.PASS
+            if why is not None:
+                if not self._confirm_rejected(addr, bytes(msg), us):
+                    return why
+                verdict = self.REPEAT
+            self._trust(e, tick)
+            return verdict
+        return None
+
+
+class AgreeCheck:
+    """For --check: do the address/parity replies readsb counted carry the aircraft's own altitude
+    and identity code? They are compared with values that no decoder's checks have touched:
+    - DF0, DF4, DF16 and DF20 altitudes with the aircraft's ADS-B barometric altitude (DF17/DF18
+      type codes 9-18) from the 5 s before;
+    - DF5 and DF21 identity codes with the code the aircraft sends most often in DF5 replies over
+      the run (aircraft with 3 or more), and with its ADS-B Mode A code (type code 28, subtype 1)
+      where it sends one."""
+    WINDOW, NEAR, FAR = 5.0, 200, 2000
+    ALT_TYPES, ID_TYPES = (0, 4, 16, 20), (5, 21)
+    MIN_REF = 3
+
+    def __init__(self):
+        self.adsb_alt = {}                                  # address -> (time, feet)
+        self.adsb_code = {}                                 # address -> Counter of ADS-B Mode A codes
+        self.alt = {df: Counter() for df in self.ALT_TYPES}
+        self.codes = {df: {} for df in self.ID_TYPES}       # type -> address -> Counter of identity codes
+
+    @staticmethod
+    def adsb_altitude(a12):
+        """Feet from the 12-bit altitude of an ADS-B airborne position, or None."""
+        if a12 == 0:
+            return None
+        if a12 & 0x10:
+            return ((((a12 & 0xFE0) >> 1) | (a12 & 0xF)) * 25) - 1000
+        return S1090Rules.altitude(((a12 & 0xFC0) << 1) | (a12 & 0x3F))
+
+    def feed(self, msg, t, counted):
+        df, n = msg[0] >> 3, len(msg)
+        if df in (17, 18) and n == 14:
+            if (df == 18 and msg[0] & 7 != 0) or crc24(msg[:11]) != int.from_bytes(msg[11:14], "big"):
+                return
+            addr, tc = int.from_bytes(msg[1:4], "big"), msg[4] >> 3
+            if 9 <= tc <= 18:
+                ft = self.adsb_altitude((msg[5] << 4) | (msg[6] >> 4))
+                if ft is not None:
+                    self.adsb_alt[addr] = (t, ft)
+            elif tc == 28 and msg[4] & 7 == 1:
+                code = ((msg[5] & 0x1F) << 8) | msg[6]
+                if code:
+                    self.adsb_code.setdefault(addr, Counter())[code] += 1
+            return
+        if not counted or (df in (0, 4, 5) and n != 7) or (df in (16, 20, 21) and n != 14):
+            return
+        if df not in self.ALT_TYPES and df not in self.ID_TYPES:
+            return
+        k = n - 3
+        addr = crc24(msg[:k]) ^ int.from_bytes(msg[k:], "big")
+        field = ((msg[2] & 0x1F) << 8) | msg[3]
+        if df in self.ID_TYPES:
+            self.codes[df].setdefault(addr, Counter())[field] += 1
+            return
+        c = self.alt[df]
+        ft = S1090Rules.altitude(field)
+        if ft is None:
+            c["all zeros" if field == 0 else "metric" if field & 0x40 else "invalid Gillham"] += 1
+            return
+        ref = self.adsb_alt.get(addr)
+        if ref is None or t - ref[0] > self.WINDOW:
+            c["no ADS-B altitude"] += 1
+        else:
+            d = abs(ft - ref[1])
+            c["near" if d <= self.NEAR else "mid" if d <= self.FAR else "far"] += 1
+
+    @staticmethod
+    def _bins(codes, ref):
+        """same / 1-2 bits / 3+ bits / no reference counts of identity codes against a reference per address."""
+        b = Counter()
+        for a, c in codes.items():
+            m = ref.get(a)
+            for code, k in c.items():
+                if m is None:
+                    b["none"] += k
+                else:
+                    d = bin(code ^ m).count("1")
+                    b["same" if d == 0 else "1-2" if d <= 2 else "3+"] += k
+        return b
+
+    def identity(self):
+        """Rows for the report: (label, type, Counter) against each reference, plus reference sizes."""
+        mode = lambda d: {a: c.most_common(1)[0][0] for a, c in d.items() if sum(c.values()) >= self.MIN_REF}
+        ref5, ref21 = mode(self.codes[5]), mode(self.codes[21])
+        refa = {a: c.most_common(1)[0][0] for a, c in self.adsb_code.items()}
+        rows = [("DF5 code", df, self._bins(self.codes[df], ref5)) for df in self.ID_TYPES]
+        rows.append(("DF21 code", 21, self._bins(self.codes[21], ref21)))
+        rows += [("ADS-B code", df, self._bins(self.codes[df], refa)) for df in self.ID_TYPES]
+        heard = set(self.codes[5]) | set(self.codes[21])
+        return rows, len(ref5), len(ref21), len(set(refa) & heard)
 
 
 class RsDecoder:
@@ -3583,6 +3984,8 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
         df11_code = {}                          # address -> [interrogator 0, other interrogator]
         heard = {}                              # counted aircraft -> [first, last] time heard
         reader, dec, rules, zrules = BeastReader(), RsDecoder(), FaupRules(), FaupRules(zero_iid=True)
+        s1090, s1090_tally = S1090Rules(), {}  # stream1090's checks replayed; type -> Counter of verdicts
+        agree = AgreeCheck()                  # replies' altitudes and identity codes against the aircraft's own
         end = time.time() + secs
         while time.time() < end:
             try:
@@ -3604,6 +4007,7 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
                 frames["DF%d" % df] += 1
                 rules.feed(msg, now)
                 zrules.feed(msg, now)
+                verdict = s1090.feed(msg, int.from_bytes(fr[0:6], "big"), now)
                 if df in (17, 18) and len(msg) == 14 and not (df == 18 and msg[0] & 7 == 4):
                     h = "%02X%02X%02X" % (msg[1], msg[2], msg[3])
                     es_addr[("~" + h) if df == 18 and msg[0] & 7 in (1, 3, 5) else h] += 1
@@ -3617,18 +4021,23 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
                 if x is UNVERIFIED:
                     unv["DF%d" % df] += 1
                 elif x:
+                    if verdict:
+                        s1090_tally.setdefault(df, Counter())[verdict] += 1
                     ac[x[0]] = ac.get(x[0], False) or x[1]
                     h = heard.get(x[0])
                     if h:
                         h[1] = now
                     else:
                         heard[x[0]] = [now, now]
+                agree.feed(msg, s1090.last_t, bool(x) and x is not UNVERIFIED)
             dec.expire(now)
         sock.close()
         out["rs"] = (frames, unv, df11, df11_addr, ac, es_addr)
         out["rs_more"] = (df11_code, heard)
         out["rules"] = rules
         out["zrules"] = zrules
+        out["s1090"] = (s1090, s1090_tally)
+        out["agree"] = agree
 
     def fa():
         cmd = shlex.split(faup_override) if faup_override else find_faup_cmd()
@@ -3794,6 +4203,10 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
             print("  every aircraft reported had a position")
     if "rs" in out and "fa" in out and out.get("rules"):
         report_unreported(out["rs"][4], out["fa"][3], out["rules"], out.get("zrules"))
+    if "rs" in out and out.get("s1090"):
+        report_s1090(out["rs"][4], *out["s1090"])
+    if "rs" in out and out.get("agree"):
+        report_agree(out["agree"])
     print()
 
 
@@ -3852,6 +4265,468 @@ def report_unreported(rs_ac, fa_ac, rules, zrules=None):
         print(f"    reported by faup1090 but not counted by readsb's side here: {len(extra):,}")
 
 
+def report_agree(agree):
+    """Do the counted address/parity replies carry the aircraft's own altitude and identity code?"""
+    print()
+    print("Do the replies carry the aircraft's own altitude and identity code? (no decoder's checks involved)")
+    pct = lambda n, d: f"{100 * n / d:.1f}%" if d else "-"
+    A = AgreeCheck
+    alt = [df for df in A.ALT_TYPES if agree.alt[df]]
+    if alt:
+        print("  altitude, against the aircraft's ADS-B barometric altitude in the 5 s before")
+        print(f"    {'type':<7}{'counted':>11}{'within 200 ft':>15}{'200-2,000 ft':>14}{'over 2,000 ft':>15}"
+              f"{'not decodable':>15}{'no ADS-B alt.':>15}")
+        for df in alt:
+            c = agree.alt[df]; n = sum(c.values())
+            bad = c["all zeros"] + c["metric"] + c["invalid Gillham"]
+            print(f"    {'DF%d' % df:<7}{n:>11,}{pct(c['near'], n):>15}{pct(c['mid'], n):>14}{pct(c['far'], n):>15}"
+                  f"{pct(bad, n):>15}{pct(c['no ADS-B altitude'], n):>15}")
+        parts = []
+        for df in alt:
+            c = agree.alt[df]; n = sum(c.values())
+            if c["all zeros"] + c["metric"] + c["invalid Gillham"]:
+                parts.append(f"DF{df} all zeros {pct(c['all zeros'], n)}, metric {pct(c['metric'], n)},"
+                             f" invalid Gillham {pct(c['invalid Gillham'], n)}")
+        if parts:
+            print("  not decodable, by altitude field:")
+            for x in parts:
+                print("    " + x)
+    rows, n5, n21, na = agree.identity()
+    if any(sum(b.values()) for _, _, b in rows):
+        print(f"  identity code, against the code the aircraft sends most often in DF5 ({n5:,} aircraft with 3 or more DF5 replies)")
+        print(f"    {'type':<7}{'counted':>11}{'same code':>11}{'1-2 bits differ':>17}{'3+ bits differ':>16}{'no reference':>14}")
+        for label, df, b in rows:
+            if label != "DF5 code":
+                continue
+            n = sum(b.values())
+            print(f"    {'DF%d' % df:<7}{n:>11,}{pct(b['same'], n):>11}{pct(b['1-2'], n):>17}{pct(b['3+'], n):>16}{pct(b['none'], n):>14}")
+        for label, df, b in rows:
+            n = sum(b.values()) - b["none"]
+            if label == "DF21 code" and n:
+                print(f"  DF21, against the code the aircraft sends most often in DF21 ({n21:,} aircraft with 3 or more):"
+                      f" same {pct(b['same'], n)}, 1-2 bits differ {pct(b['1-2'], n)}, 3+ bits differ {pct(b['3+'], n)}")
+        ads = [(df, b) for label, df, b in rows if label == "ADS-B code" and sum(b.values()) - b["none"]]
+        if ads:
+            txt = "; ".join(f"DF{df} {sum(b.values()) - b['none']:,} replies: same {pct(b['same'], sum(b.values()) - b['none'])},"
+                            f" 1-2 bits differ {pct(b['1-2'], sum(b.values()) - b['none'])},"
+                            f" 3+ bits differ {pct(b['3+'], sum(b.values()) - b['none'])}" for df, b in ads)
+            print(f"  against the aircraft's ADS-B Mode A code (type code 28; {na:,} aircraft sent one): {txt}")
+        else:
+            print("  against the aircraft's ADS-B Mode A code: no aircraft heard sent one (type code 28, subtype 1)")
+    print("    counted = tied to a known aircraft, as in the readsb table above")
+    print("    within 200 ft allows for climbs and descents over the 5 s and for 100 ft Gillham steps")
+    print("    bits differ = how many of the identity code's 13 bits don't match the reference")
+
+
+def report_s1090(rs_ac, rules, tally):
+    """What stream1090's checks (S1090Rules) would keep of the messages readsb counted."""
+    print()
+    print("What stream1090 would pass on (its checks replayed on these messages; stream1090 commit cba1556)")
+    if not tally:
+        print("  no messages counted")
+        return
+    R = S1090Rules
+    pct = lambda n, d: f"{100 * n / d:.1f}%" if d else "-"
+    ap = [df for df in (0, 4, 5, 16, 20, 21) if df in tally]
+    if ap:
+        print(f"    {'type':<8}{'counted':>12}{'would pass':>12}{'not active':>12}{'not trusted':>13}{'altitude/identity check':>25}")
+        for df in ap:
+            c = tally[df]; n = sum(c.values())
+            value = sum(c[k] for k in R.VALUE_CHECK)
+            print(f"    {'DF%d' % df:<8}{n:>12,}{pct(c[R.PASS] + c[R.REPEAT], n):>12}{pct(c[R.NOT_ACTIVE], n):>12}"
+                  f"{pct(c[R.NOT_TRUSTED], n):>13}{pct(value, n):>25}")
+    ex = [df for df in (11, 17, 18) if df in tally]
+    if ex:
+        print(f"    {'type':<8}{'counted':>12}{'would pass':>12}{'held back':>12}{'no 2nd reply in 2 s':>21}{'screened out':>14}")
+        for df in ex:
+            c = tally[df]; n = sum(c.values())
+            print(f"    {'DF%d' % df:<8}{n:>12,}{pct(c[R.PASS], n):>12}{pct(c[R.HELD_FIRST] + c[R.HELD_CONFIRM], n):>12}"
+                  f"{pct(c[R.UNPAIRED], n):>21}{pct(c[R.SCREEN], n):>14}")
+    lines = []
+    for df in ap:
+        c = tally[df]; n = sum(c.values())
+        parts = [f"{k} {pct(c[k], n)}" for k in R.VALUE_CHECK if c[k]]
+        if parts:
+            lines.append(f"    DF{df:<4}" + ", ".join(parts))
+    if lines:
+        print("  altitude/identity check, by reason (share of the type's counted messages):")
+        print("\n".join(lines))
+    rep = [f"DF{df} {pct(tally[df][R.REPEAT], sum(tally[df].values()))}" for df in ap if tally[df][R.REPEAT]]
+    if rep:
+        print("  passed only because the identical frame came again within 2 s (included above): " + ", ".join(rep))
+    modes = [h for h, adsb in rs_ac.items() if not adsb and not h.startswith("~")]
+    if modes:
+        addrs = {h: int(h, 16) for h in modes}
+        trusted = [h for h, a in addrs.items() if a in rules.trusted_ever]
+        never = [a for h, a in addrs.items() if a not in rules.trusted_ever]
+        gaps = [rules.df11.get(a, [0, 0, None, None])[3] for a in never]
+        within = sum(1 for g in gaps if g is not None and g <= 2)
+        mid = sum(1 for g in gaps if g is not None and 2 < g <= 10)
+        far = sum(1 for g in gaps if g is None or g > 10)
+        no_code0 = sum(1 for a in never if rules.df11.get(a, [0])[0] == 0)
+        print(f"  Mode S only aircraft readsb counted: {len(modes):,}")
+        print(f"    trusted by these rules at some point: {len(trusted):,}")
+        print(f"    never trusted: {len(never):,} (closest two DF11s within 2 s: {within:,}, 2-10 s apart: {mid:,},"
+              f" more than 10 s: {far:,}; {no_code0:,} sent no code-0 DF11)")
+    timing = ("the receiver's 12 MHz timestamps" if rules.ts_used and not rules.arrival_used
+              else "arrival times" if not rules.ts_used
+              else "the receiver's timestamps, then arrival times (timestamps did not track the clock)")
+    print(f"  timing from {timing}; address-table collisions: {rules.collisions:,}")
+    print("    counted = tied to a known aircraft, as in the readsb table above")
+    print("    would pass = what stream1090 passes on had it decoded exactly these messages; it says nothing about")
+    print("      what stream1090 decodes, and on a receiver already running stream1090 it tells nothing")
+    print("    not active = address unseen for 10 s or never in the table; not trusted = trust (30 s) lapsed or never earned")
+    print("    altitude/identity check = DF0/4/16/20 more than 2,000 ft from the last altitude, DF5/21 not the identity")
+    print("      of the previous identity reply (the first one is held), with no identical frame again within 2 s")
+    print("    held back = first sighting of an address, or the DF11 that confirms one; no 2nd reply in 2 s = a DF11")
+    print("      with a radar's code, from an untrusted address, not followed by another within 2 s")
+
+
+# ---------------------------------------------------------------- --capture and --compare
+
+def run_capture(host, port, secs, path):
+    """Record readsb's Beast output to a file for secs seconds, starting on the next whole minute,
+    so captures started on two receivers within the same minute cover the same time."""
+    start = (int(time.time()) // 60 + 1) * 60
+    print(f"fa-funnel {VERSION}: recording readsb ({host}:{port}) to {path} for {secs} s, starting "
+          + time.strftime("%H:%M:%S UTC", time.gmtime(start)), flush=True)
+    time.sleep(max(0.0, start - time.time()))
+    try:
+        sock = socket.create_connection((host, port), timeout=5)
+    except OSError as e:
+        print(f"  can't connect to readsb: {e}")
+        return 1
+    sock.settimeout(1.0)
+    total, end = 0, start + secs
+    with open(path, "wb") as f:
+        while time.time() < end:
+            try:
+                data = sock.recv(65536)
+            except socket.timeout:
+                continue
+            if not data:
+                print("  readsb closed the connection early")
+                break
+            f.write(data)
+            total += len(data)
+    sock.close()
+    print(f"  wrote {total:,} bytes")
+    return 0
+
+
+def read_capture(path):
+    """Mode S frames of a Beast capture, sorted by timestamp: (ticks, messages, counted).
+    counted = tied to a known aircraft by the same rules as --check (RsDecoder)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    raw, i, n = [], 0, len(data)
+    find = data.find
+    while True:
+        s = find(b"\x1a", i)
+        if s < 0 or s + 1 >= n:
+            break
+        ftype = data[s + 1]
+        plen = FRAME_PAYLOAD.get(ftype)
+        if plen is None:
+            i = s + (2 if ftype == 0x1A else 1)
+            continue
+        need, j = 7 + plen, s + 2
+        chunk = data[j:j + need]
+        if b"\x1a" not in chunk:                # the usual case: nothing escaped
+            if len(chunk) < need:
+                break
+            if ftype != 0x31:
+                raw.append(chunk)
+            i = j + need
+            continue
+        frame, ok = bytearray(), True
+        while len(frame) < need and j < n:
+            b = data[j]
+            if b == 0x1A:
+                if j + 1 < n and data[j + 1] == 0x1A:
+                    frame.append(0x1A)
+                    j += 2
+                    continue
+                ok = False
+                break
+            frame.append(b)
+            j += 1
+        if ok and len(frame) == need and ftype != 0x31:
+            raw.append(bytes(frame))
+        i = j
+    del data
+    magic = MLAT_MAGIC.to_bytes(6, "big")
+    raw = [fr for fr in raw if fr[:6] != magic]
+    raw.sort()                                  # the 6-byte timestamp comes first, so this is time order
+    dec, ts, msgs, counted = RsDecoder(), array("q"), [], bytearray()
+    for k, fr in enumerate(raw):
+        raw[k] = None                           # keep only one copy of each frame in memory
+        tick = int.from_bytes(fr[0:6], "big")
+        now = tick / 12e6
+        x = dec.decode(0x32 if len(fr) == 14 else 0x33, fr, now)
+        ts.append(tick)
+        msgs.append(fr[7:])
+        counted.append(1 if x and x is not UNVERIFIED else 0)
+        if k % 4096 == 0:
+            dec.expire(now)
+    return ts, msgs, counted
+
+
+def _median(v):
+    v = sorted(v)
+    return v[len(v) // 2] if v else 0
+
+
+class CaptureClock:
+    """Maps one capture's timestamps onto the other's, from ADS-B messages found exactly once in
+    each (positions and velocities rarely repeat), smoothed over neighbouring anchors so slow
+    drift and any step in either decoder's sample count are followed."""
+    WINDOW = 15
+
+    def __init__(self, ts_a, msgs_a, ts_b, msgs_b):
+        def unique17(ts, msgs):
+            seen, first = Counter(), {}
+            for t, m in zip(ts, msgs):
+                if m[0] >> 3 == 17 and len(m) == 14:
+                    seen[m] += 1
+                    first.setdefault(m, t)
+            return {m: first[m] for m, c in seen.items() if c == 1}
+        ua, ub = unique17(ts_a, msgs_a), unique17(ts_b, msgs_b)
+        pairs = sorted((ub[m], ua[m] - ub[m]) for m in ua.keys() & ub.keys())
+        pairs = pairs[::max(1, len(pairs) // 60000)]
+        offs = [o for _, o in pairs]
+        w = self.WINDOW
+        smooth = [_median(offs[max(0, i - w):i + w + 1]) for i in range(len(offs))]
+        keep = [i for i in range(len(offs)) if abs(offs[i] - smooth[i]) <= 240]
+        self.tb = [pairs[i][0] for i in keep]
+        self.off = [smooth[i] for i in keep]
+        self.ta = [t + o for t, o in zip(self.tb, self.off)]
+        resid = sorted(abs(offs[i] - smooth[i]) for i in keep)
+        self.anchors = len(keep)
+        self.spread_us = resid[int(len(resid) * 0.95)] / 12 if resid else 0.0
+        self.steps = sum(1 for a, b in zip(self.off, self.off[1:]) if abs(a - b) > 120)
+
+    def b_to_a(self, t):
+        i = bisect.bisect_left(self.tb, t)
+        if i >= len(self.tb) or (i > 0 and t - self.tb[i - 1] < self.tb[i] - t):
+            i -= 1
+        return t + self.off[i]
+
+    def a_to_b(self, t):
+        i = bisect.bisect_left(self.ta, t)
+        if i >= len(self.ta) or (i > 0 and t - self.ta[i - 1] < self.ta[i] - t):
+            i -= 1
+        return t - self.off[i]
+
+
+def _match_key(m):
+    return m[:4] if m[0] >> 3 == 11 and len(m) == 7 else m       # a decoder may zero DF11's code
+
+
+def run_compare(path_a, path_b, labels=None):
+    """Compare two Beast captures of the same air, frame by frame (see --compare)."""
+    TOL, NEAR, CHANCE = 3600, 180, 60000                 # 300 us, 15 us, 5 ms in 12 MHz ticks
+    TYPES = (0, 4, 5, 11, 16, 17, 20, 21)
+    la, lb = labels or (os.path.splitext(os.path.basename(path_a))[0], os.path.splitext(os.path.basename(path_b))[0])
+    ts_a, ms_a, ct_a = read_capture(path_a)
+    ts_b, ms_b, ct_b = read_capture(path_b)
+    span = lambda ts: (ts[-1] - ts[0]) / 12e6 if ts else 0.0
+    print(f"fa-funnel {VERSION} --compare")
+    print(f"  A  {la:<14}{len(ts_a):>12,} Mode S frames over {span(ts_a):,.1f} s   ({path_a})")
+    print(f"  B  {lb:<14}{len(ts_b):>12,} Mode S frames over {span(ts_b):,.1f} s   ({path_b})")
+    clock = CaptureClock(ts_a, ms_a, ts_b, ms_b)
+    if clock.anchors < 100:
+        print("  can't line up the two clocks: the files share too few ADS-B messages"
+              " (recorded at the same time, from the same antenna?)")
+        return 1
+    print(f"  clocks: lined up on {clock.anchors:,} ADS-B messages found once in each file;"
+          f" 95% within {clock.spread_us:.1f} us, {clock.steps} step(s)")
+
+    # exact copies: the same bits (DF11: the same address) within 300 us
+    used_a, mate_b = bytearray(len(ts_a)), array("l", [-1]) * len(ts_b)
+    resid = {7: [], 14: []}
+    na = len(ts_a)
+    for j, m in enumerate(ms_b):
+        key = _match_key(m)
+        p = clock.b_to_a(ts_b[j])
+        best = None
+        i = bisect.bisect_left(ts_a, p - TOL)
+        while i < na and ts_a[i] <= p + TOL:
+            o = ms_a[i]
+            if not used_a[i] and len(o) == len(m) and (o == m or (len(key) == 4 and o[:4] == key and o[0] >> 3 == 11)):
+                d = abs(ts_a[i] - p)
+                if best is None or d < best[0]:
+                    best = (d, i)
+            i += 1
+        if best:
+            i = best[1]
+            used_a[i], mate_b[j] = 1, i
+            if len(resid[len(m)]) < 20000:
+                resid[len(m)].append(ts_a[i] - p)
+    corr = {L: _median(v) for L, v in resid.items()}
+    print(f"    short frames sit {corr[7] / 12:+.1f} us and long frames {corr[14] / 12:+.1f} us from that alignment")
+
+    # near copies: unmatched frames of the same type and length within 15 us, with different bits
+    def near(ts_from, ms_from, j, ts_to, ms_to, taken, to_time, shift=0):
+        m = ms_from[j]
+        p = to_time(ts_from[j]) + shift
+        lo = bisect.bisect_left(ts_to, p - NEAR)
+        best = None
+        for i in range(lo, len(ts_to)):
+            if ts_to[i] > p + NEAR:
+                break
+            o = ms_to[i]
+            if taken[i] or len(o) != len(m) or o[0] >> 3 != m[0] >> 3:
+                continue
+            d = bin(int.from_bytes(o, "big") ^ int.from_bytes(m, "big")).count("1")
+            if best is None or d < best[0]:
+                best = (d, i)
+        return best
+    pairs, near_a, near_b = [], bytearray(len(ts_a)), bytearray(len(ts_b))
+    chance, tried = 0, 0
+    taken_a = bytearray(used_a)
+    to_a = lambda t, L: clock.b_to_a(t) + corr[L]
+    to_b = lambda t, L: clock.a_to_b(t) - corr[L]
+    for j in range(len(ts_b)):
+        if mate_b[j] >= 0 or not ct_b[j] or ms_b[j][0] >> 3 not in TYPES:
+            continue
+        L = len(ms_b[j])
+        hit = near(ts_b, ms_b, j, ts_a, ms_a, taken_a, lambda t: to_a(t, L))
+        tried += 1
+        if near(ts_b, ms_b, j, ts_a, ms_a, taken_a, lambda t: to_a(t, L), CHANCE):
+            chance += 1
+        if hit:
+            i = hit[1]
+            taken_a[i], near_a[i], near_b[j] = 1, 1, 1
+            pairs.append((i, j, hit[0]))
+    taken_b = bytearray(1 if (near_b[j] or mate_b[j] >= 0) else 0 for j in range(len(ts_b)))
+    for i in range(len(ts_a)):
+        if used_a[i] or near_a[i] or not ct_a[i] or ms_a[i][0] >> 3 not in TYPES:
+            continue
+        L = len(ms_a[i])
+        hit = near(ts_a, ms_a, i, ts_b, ms_b, taken_b, lambda t: to_b(t, L))
+        if hit:
+            j = hit[1]
+            taken_b[j], near_a[i], near_b[j] = 1, 1, 1
+            pairs.append((i, j, hit[0]))
+
+    # the aircraft's own values: ADS-B altitude (5 s before) and Mode A code, else its usual DF5 code
+    alt_ref, code_adsb, code_df5 = {}, {}, {}
+    for side, (ts, ms, ct) in enumerate(((ts_a, ms_a, ct_a), (ts_b, ms_b, ct_b))):
+        for t, m, c in zip(ts, ms, ct):
+            df = m[0] >> 3
+            if df in (17, 18) and len(m) == 14 and not (df == 18 and m[0] & 7) \
+                    and crc24(m[:11]) == int.from_bytes(m[11:], "big"):
+                addr, tc = int.from_bytes(m[1:4], "big"), m[4] >> 3
+                tb = clock.a_to_b(t) if side == 0 else t
+                if 9 <= tc <= 18:
+                    ft = AgreeCheck.adsb_altitude((m[5] << 4) | (m[6] >> 4))
+                    lst = alt_ref.setdefault(addr, [])
+                    if ft is not None and (not lst or abs(tb - lst[-1][0]) >= 6_000_000):
+                        lst.append((tb, ft))            # one every half second is plenty
+                elif tc == 28 and m[4] & 7 == 1:
+                    code = ((m[5] & 0x1F) << 8) | m[6]
+                    if code:
+                        code_adsb.setdefault(addr, Counter())[code] += 1
+            elif df == 5 and len(m) == 7 and c:
+                addr = crc24(m[:4]) ^ int.from_bytes(m[4:], "big")
+                code_df5.setdefault(addr, Counter())[((m[2] & 0x1F) << 8) | m[3]] += 1
+    for v in alt_ref.values():
+        v.sort()
+    alt_t = {a: [x[0] for x in v] for a, v in alt_ref.items()}
+    code_ref = {a: c.most_common(1)[0][0] for a, c in code_df5.items() if sum(c.values()) >= 3}
+    code_ref.update({a: c.most_common(1)[0][0] for a, c in code_adsb.items()})
+
+    def own(m, tb):
+        """True / False: does this reply carry the aircraft's altitude or identity code; None: no reference."""
+        df = m[0] >> 3
+        if df not in (0, 4, 5, 16, 20, 21):
+            return None
+        k = len(m) - 3
+        addr = crc24(m[:k]) ^ int.from_bytes(m[k:], "big")
+        field = ((m[2] & 0x1F) << 8) | m[3]
+        if df in (5, 21):
+            ref = code_ref.get(addr)
+            return None if ref is None else field == ref
+        lst = alt_t.get(addr)
+        if not lst:
+            return None
+        x = bisect.bisect_right(lst, tb) - 1
+        if x < 0 or tb - lst[x] > 5 * 12e6:
+            return None
+        ft = S1090Rules.altitude(field)
+        return ft is not None and abs(ft - alt_ref[addr][x][1]) <= 200
+
+    rows = {df: Counter() for df in TYPES}
+    agree = {df: {k: Counter() for k in ("both", "onlyA", "onlyB", "nearA", "nearB")} for df in TYPES}
+    for i in range(len(ts_a)):
+        df = ms_a[i][0] >> 3
+        if df in TYPES and ct_a[i]:
+            rows[df]["A"] += 1
+            if not used_a[i] and not near_a[i]:
+                rows[df]["onlyA"] += 1
+                agree[df]["onlyA"][own(ms_a[i], clock.a_to_b(ts_a[i]))] += 1
+    for j in range(len(ts_b)):
+        df = ms_b[j][0] >> 3
+        if df in TYPES and ct_b[j]:
+            rows[df]["B"] += 1
+            if mate_b[j] >= 0:
+                rows[df]["both"] += 1
+                agree[df]["both"][own(ms_b[j], ts_b[j])] += 1
+            elif not near_b[j]:
+                rows[df]["onlyB"] += 1
+                agree[df]["onlyB"][own(ms_b[j], ts_b[j])] += 1
+    dists = {df: [] for df in TYPES}
+    same_addr = Counter()
+    for i, j, d in pairs:
+        df = ms_b[j][0] >> 3
+        rows[df]["near"] += 1
+        dists[df].append(d)
+        agree[df]["nearA"][own(ms_a[i], clock.a_to_b(ts_a[i]))] += 1
+        agree[df]["nearB"][own(ms_b[j], ts_b[j])] += 1
+        if df in (0, 4, 5, 16, 20, 21):
+            k = len(ms_a[i]) - 3
+            if crc24(ms_a[i][:k]) ^ int.from_bytes(ms_a[i][k:], "big") == crc24(ms_b[j][:k]) ^ int.from_bytes(ms_b[j][k:], "big"):
+                same_addr[df] += 1
+
+    print()
+    print("Counted frames (tied to a known aircraft in their own file), matched between the files")
+    print(f"    {'type':<6}{'A counted':>11}{'B counted':>11}{'in both':>11}{'only A':>10}{'only B':>10}{'near copies':>13}")
+    for df in TYPES:
+        r = rows[df]
+        if r["A"] or r["B"]:
+            print(f"    {'DF%d' % df:<6}{r['A']:>11,}{r['B']:>11,}{r['both']:>11,}{r['onlyA']:>10,}{r['onlyB']:>10,}{r['near']:>13,}")
+    pct_chance = 100 * chance / tried if tried else 0.0
+    print("    in both = the same bits within 300 us (DF11: the same address, as a decoder may zero its code)")
+    print("    near copy = an unmatched frame of the same type within 15 us in the other file, with different bits;")
+    print(f"      {pct_chance:.1f}% of frames find one by chance (the same search 5 ms away)")
+    print()
+    print("Share carrying the aircraft's own altitude or identity code (of those with one to compare; count in brackets)")
+    print(f"    {'type':<6}{'in both':>17}{'only A':>17}{'only B':>17}{'near, A version':>19}{'near, B version':>19}")
+    def cell(c):
+        n = c[True] + c[False]
+        return f"{100 * c[True] / n:.1f}% ({n:,})" if n else "-"
+    for df in (0, 4, 5, 16, 20, 21):
+        a = agree[df]
+        if any(sum(a[k].values()) for k in a):
+            print(f"    {'DF%d' % df:<6}{cell(a['both']):>17}{cell(a['onlyA']):>17}{cell(a['onlyB']):>17}"
+                  f"{cell(a['nearA']):>19}{cell(a['nearB']):>19}")
+    print("    own altitude = within 200 ft of the aircraft's ADS-B altitude in the 5 s before; own identity code ="
+          " its ADS-B Mode A code, or the code it sends most often in DF5")
+    lines = []
+    for df in TYPES:
+        if dists[df]:
+            ap = f", both versions give the same address {100 * same_addr[df] / len(dists[df]):.0f}%" if df in (0, 4, 5, 16, 20, 21) else ""
+            lines.append(f"    DF{df:<4}{len(dists[df]):>8,} pairs, bits that differ: median {_median(dists[df])}{ap}")
+    if lines:
+        print()
+        print("Near copies")
+        print("\n".join(lines))
+    print()
+    print("  A frame in only one file can be a reply the other decoder didn't hear, or heard and didn't pass on.")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 def start_event(state_dir):
@@ -3900,12 +4775,22 @@ def main():
     ap.add_argument("--at", help="time for --note, in UTC: 2026-12-04T14:00Z or 14:00 (default now)")
     ap.add_argument("--check", type=int, metavar="SECONDS",
                     help="watch readsb and a faup1090 copy for SECONDS, print what was seen (1090 MHz only), and exit")
+    ap.add_argument("--capture", nargs=2, metavar=("SECONDS", "FILE"),
+                    help="record readsb's Beast output to FILE for SECONDS, starting on the next whole minute, and exit")
+    ap.add_argument("--compare", nargs=2, metavar=("FILE_A", "FILE_B"),
+                    help="compare two --capture files of the same air, frame by frame, and exit")
+    ap.add_argument("--labels", metavar="A,B", help="names for the two files in --compare (default: the file names)")
     ap.add_argument("--aircraft-json", default="/run/readsb/aircraft.json", metavar="PATH",
                     help="readsb's aircraft.json, for --check's messages per aircraft (default: %(default)s)")
     ap.add_argument("--period", type=int, default=3600, help=argparse.SUPPRESS)       # testing only
     ap.add_argument("--day-factor", type=int, default=24, help=argparse.SUPPRESS)     # testing only
     args = ap.parse_args()
 
+    if args.capture:
+        sys.exit(run_capture(args.readsb_host, args.readsb_port, max(5, int(args.capture[0])), args.capture[1]))
+    if args.compare:
+        labels = tuple(x.strip() for x in args.labels.split(",", 1)) if args.labels and "," in args.labels else None
+        sys.exit(run_compare(args.compare[0], args.compare[1], labels))
     if args.check:
         run_check(args.readsb_host, args.readsb_port, args.faup_cmd, max(5, args.check), args.aircraft_json)
         return
