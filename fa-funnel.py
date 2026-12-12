@@ -27,7 +27,8 @@ PiAware or graphs1090 is changed.
 
 The page also shows MLAT sync counts read from PiAware's log (kept in mlat.csv), live
 rates and the latest reports (/live.json), a status chip for the Airspy's lost USB buffers
-(from airspy_adsb's own stats file, while airspy_adsb runs), a 7-day hour-by-hour heatmap, changes against
+(from airspy_adsb's own stats file, while airspy_adsb runs), an Airspy health card when the
+receiver runs the custom Airspy R2 firmware with airspy_stats -j, a 7-day hour-by-hour heatmap, changes against
 yesterday up to the same hour, and a larger static image of any chart to share.
 
 Not counted: FlightAware's MLAT results, which are computed on its servers. Aircraft that
@@ -69,7 +70,7 @@ import traceback
 from array import array
 from collections import Counter, OrderedDict, deque
 
-VERSION = "1.0.27"                               # shown on the page, in the log and by --version
+VERSION = "1.0.28"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -2586,6 +2587,10 @@ tr.fresh td{animation:fresh 3s ease-out}
 <h2>Right now</h2>
 <p class="note2">Rates over the latest 10 seconds (numerical values); the trendlines show the last 10 minutes. Updates every 10 seconds.</p>
 <div class="livegrid" id="live"></div>
+<div id="health-wrap" hidden><h3 class="h3gap">Airspy health (firmware counters)</h3>
+<p class="note2" id="health-note">Counted by the Airspy itself (custom Airspy R2 firmware, read by airspy_stats), in blocks of samples. Lost: never sent to the computer. Corrupted: sent after being overwritten. Late: sent while being overwritten. Hot: a sample within 3 dB of full scale (tuner overload). Clip: a sample at the ADC's limits. A few lost blocks and a clip around a decoder start or stop are normal; counts while streaming steadily point to a problem.</p>
+<p class="note2" id="health-sites"></p>
+<div class="tablewrap"><table id="health"></table></div></div>
 <div class="tablewrap feedwrap"><div class="feedhead"><h3>Latest dozen aircraft reported to FlightAware</h3></div><table id="feed"></table></div>
 <div id="stations-wrap" hidden><h3 class="h3gap">Ground stations heard (last 10 minutes)</h3>
 <p class="note2">FIS-B ground stations transmit all the time, so they are a steady check on the 978 MHz chain even when few aircraft are flying. Stations are numbered from the nearest rather than shown by position, and distances are rounded to the nearest 10 nm, so a screenshot can't place your receiver. This table is never shared with the comparison site.</p>
@@ -3061,7 +3066,8 @@ function chips(){
   const ml=BAND==="1090"&&DATA&&DATA.mlat?DATA.mlat:null,mlast=ml&&ml.latest&&Date.now()/1000-ml.latest.t<2400?ml.latest:null;
   const ab=BAND==="1090"&&LIVE&&LIVE.airspy?LIVE.airspy:null,stale=ab&&ab.age>180;
   const dec=BAND==="1090"&&LIVE&&LIVE.decoder?LIVE.decoder:null,pdec=BAND==="1090"&&PEER?PEER.decoder:null;
-  const key=JSON.stringify([BAND,st[cfg.src],st.faup,DATA&&DATA.peer,PEER&&PEER.site,!!PEERERR,mlast&&mlast.peers,ml&&ml.error,ab&&ab.lost_buffers,stale,dec,pdec]);
+  const hc=BAND==="1090"?healthChip(LIVE&&LIVE.health):null;
+  const key=JSON.stringify([BAND,st[cfg.src],st.faup,DATA&&DATA.peer,PEER&&PEER.site,!!PEERERR,mlast&&mlast.peers,ml&&ml.error,ab&&ab.lost_buffers,stale,dec,pdec,hc]);
   if(key===CHIPKEY)return;CHIPKEY=key;el.textContent="";
   const chip=(ok,text,tip)=>{const c=h("span","chip "+(ok?"ok":"down"),null,el);h("span","ic",ok?"✓":"✕",c);c.appendChild(document.createTextNode(text));if(tip)c.title=tip;return c;};
   // which demodulator feeds readsb: airspy_adsb or stream1090 (nothing shown for others)
@@ -3073,11 +3079,63 @@ function chips(){
   else if(mlast)chip(mlast.peers>0,mlast.peers>0?"MLAT synced with "+nf(mlast.peers)+" receivers":"MLAT not synchronized");
   if(ab)chip(!stale&&ab.lost_buffers===0,stale?"airspy_adsb stats not updating":"Airspy lost buffers: "+nf(ab.lost_buffers),
     "From airspy_adsb's stats file, updated about once a minute. Lost buffers mean the USB link or the CPU fell behind the Airspy, and samples were dropped.");
+  if(hc)chip(hc[0],hc[1],"From the Airspy's own firmware counters (custom Airspy R2 firmware, read by airspy_stats). Lost or corrupted blocks are samples that never reached the decoder intact; see Airspy health below.");
   if(DATA&&DATA.peer){if(PEER&&!PEERERR)chip(true,PEER.site+" reachable"+(pdec?" · decoder "+pdec:"")+(PEER.version===DATA.version?"":PEER.version?" · runs fa-funnel "+PEER.version:" · runs an older fa-funnel"));else if(PEERERR)chip(false,"comparison site unreachable");}
 }
 
 /* ---------- right now ---------- */
+/* ---------- Airspy health (airspy_stats -j, custom firmware) ---------- */
+function healthDev(hl){if(!hl||!hl.devices||!hl.devices.length)return null;return hl.devices.find(d=>d.online)||hl.devices[0];}
+function healthStale(hl){return hl.age>Math.max(60,3*(hl.interval_s||10));}
+function healthChip(hl){
+  const d=healthDev(hl);if(!d)return null;
+  if(healthStale(hl))return [false,"Airspy health: airspy_stats not updating"];
+  if(!d.online)return [false,"Airspy off USB"+(d.offline_s!=null?" for "+durText(d.offline_s):"")];
+  const iv=d.interval&&d.interval.counts;
+  if(!iv)return [true,"Airspy firmware: connected"];
+  const lost=iv.skipped+iv.overrun,hw=iv.fifo+iv.dma_errors,secs=Math.round(d.interval.seconds);
+  if(hw)return [false,"Airspy hardware errors: "+nf(hw)+" in "+secs+" s"];
+  if(lost&&!iv.stream_starts)return [false,"Airspy lost "+nf(lost)+" block"+(lost===1?"":"s")+" in "+secs+" s"];
+  if(iv.stream_starts)return [true,"Airspy stream restarted"];
+  return [true,"Airspy firmware: no lost samples"];
+}
+function durText(s){s=Math.max(0,Math.round(s));return s>=86400?Math.floor(s/86400)+"d "+Math.floor(s%86400/3600)+"h":s>=3600?Math.floor(s/3600)+"h "+two(Math.floor(s%3600/60))+"m":s>=60?Math.floor(s/60)+"m "+two(s%60)+"s":s+" s";}
+function renderHealth(){
+  const wrap=$("health-wrap");if(!DATA){wrap.hidden=true;return;}
+  const mine=LIVE?LIVE.health:null,theirs=PEER?PEER.health:null;
+  if(BAND!=="1090"||(!healthDev(mine)&&!healthDev(theirs))){wrap.hidden=true;return;}
+  wrap.hidden=false;
+  const rows=[],notes=[];
+  const add=(site,hl)=>{
+    if(!hl)return;const many=hl.devices.length>1,stale=healthStale(hl);
+    for(const d of hl.devices){
+      const who=site+(many?" ("+d.serial.slice(-4)+")":"");
+      const bits=[who+": "+(d.online?(d.streaming?"streaming":"not streaming"):"off USB")];
+      if(d.rate_hz)bits.push((d.rate_hz/1e6).toFixed(d.rate_hz%1e6?3:0)+" MSPS"+(d.packed?" packed":""));
+      if(d.uptime_s!=null)bits.push("up "+durText(d.uptime_s));
+      if(d.watchdog)bits.push("watchdog "+(d.watchdog.enabled?"on":"off")+", "+nf(d.watchdog.resets)+" reset"+(d.watchdog.resets===1?"":"s")+(d.watchdog.faults?", "+nf(d.watchdog.faults)+" fault"+(d.watchdog.faults===1?"":"s"):""));
+      if(stale)bits.push("not updated for "+durText(hl.age));
+      notes.push(bits.join(", "));
+      if(d.interval)rows.push({who:who,win:"last "+Math.round(d.interval.seconds)+" s",c:d.interval.counts});
+      rows.push({who:who,win:d.uptime_s!=null?"since it started ("+durText(d.uptime_s)+")":"since it started",c:d.device});
+    }
+  };
+  add(DATA.site,mine);if(PEER)add(PEER.site,theirs);
+  $("health-sites").textContent=notes.join(" · ");
+  const z=v=>v==null?"–":nf(v);
+  table($("health"),"Site · window",[
+    ["Sent","",r=>z(r.c.sent)],
+    ["Lost","",r=>z(r.c.skipped)],
+    ["Corrupted","",r=>z(r.c.overrun)],
+    ["Late","",r=>z(r.c.late)],
+    ["Hot","",r=>r.c.hot==null?"–":nf(r.c.hot)+(r.c.dma_blocks?" ("+(100*r.c.hot/r.c.dma_blocks).toFixed(r.c.hot&&r.c.hot*1e4<r.c.dma_blocks?4:2)+"%)":"")],
+    ["Clip hi / lo","",r=>z(r.c.clip_hi)+" / "+z(r.c.clip_lo)],
+    ["FIFO / DMA errors","",r=>z(r.c.fifo)+" / "+z(r.c.dma_errors)],
+    ["Stream starts","",r=>z(r.c.stream_starts)]],
+    rows,r=>r.who+" · "+r.win,"No counters yet");
+}
 function renderLive(){
+  renderHealth();
   const lv=L(),cfg=CFG[BAND],el=$("live"),tb=$("feed");
   el.textContent="";tb.textContent="";
   if(!lv)return;
@@ -3879,7 +3937,49 @@ def csv_download_name(site, name):
     return f"{prefix}-{name}"
 
 
-def make_handler(col, state_dir, col978=None, mlog=None, airspy=None):
+class AirspyHealth:
+    """airspy_stats's JSON file (airspy_stats -j), written from the counters of the custom
+    Airspy R2 firmware (github.com/cnuwer/airspy-r2-firmware-patches): blocks of samples
+    lost, corrupted or at risk inside the receiver, the tuner overload gauge, ADC and DMA
+    errors, and the watchdog. Receivers without that firmware simply have no file, and the
+    page shows nothing for it."""
+
+    def __init__(self, path):
+        self.path = path
+        self.cache = (0.0, None)
+        self.warned = False
+        self.seen = False
+
+    def read(self):
+        now = time.time()
+        if not self.path or now - self.cache[0] < 5:
+            return self.cache[1]
+        out = None
+        try:
+            mtime = os.stat(self.path).st_mtime
+            with open(self.path) as f:
+                d = json.load(f)
+            if (isinstance(d, dict) and d.get("format") == 1
+                    and isinstance(d.get("devices"), list)):
+                out = {"age": max(0, int(now - mtime)), "interval_s": d.get("interval_s"),
+                       "devices": [x for x in d["devices"] if isinstance(x, dict)]}
+                if not self.seen:
+                    log(f"reading Airspy firmware counters from {self.path}")
+                    self.seen = True
+            elif not self.warned:
+                log(f"{self.path} is not an airspy_stats file of a known format; no health card")
+                self.warned = True
+        except FileNotFoundError:
+            pass                                # no custom firmware or no airspy_stats: no card
+        except (OSError, ValueError) as e:
+            if not self.warned:
+                log(f"cannot read {self.path} ({e}); no health card")
+                self.warned = True
+        self.cache = (now, out)
+        return out
+
+
+def make_handler(col, state_dir, col978=None, mlog=None, airspy=None, health=None):
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code, ctype, body, shared=False, filename=None):
             self.send_response(code)
@@ -3903,6 +4003,9 @@ def make_handler(col, state_dir, col978=None, mlog=None, airspy=None):
                     snap["mlat"] = mlog.snapshot(col.period)
                 if col978:
                     snap["uat"] = col978.snapshot(with_notes=False)
+                hl = health.read() if health else None
+                if hl:
+                    snap["health"] = hl         # so a comparison site can show it too
                 self._send(200, "application/json", json.dumps(snap).encode(), shared=True)
             elif path == "/live.json":
                 live = col.live_snapshot()
@@ -3913,6 +4016,9 @@ def make_handler(col, state_dir, col978=None, mlog=None, airspy=None):
                     live["decoder"] = {"name": w.seen, "ever": w.ever}
                 if col978:
                     live["uat"] = col978.live_snapshot()
+                hl = health.read() if health else None
+                if hl:
+                    live["health"] = hl
                 self._send(200, "application/json", json.dumps(live).encode(), shared=True)
             elif path == "/stations.json" and col978:
                 # same-origin only: station distances would give away the receiver's location
@@ -4772,6 +4878,9 @@ def main():
     ap.add_argument("--airspy-stats", default="/run/airspy_adsb/stats.json", metavar="PATH",
                     help="airspy_adsb's stats file, for the lost-buffers chip, shown while airspy_adsb runs "
                          "(default: %(default)s; none to turn off)")
+    ap.add_argument("--airspy-health", default="/run/airspy-stats/stats.json", metavar="PATH",
+                    help="airspy_stats's JSON file (airspy_stats -j, custom Airspy R2 firmware), for the "
+                         "Airspy health card (default: %(default)s; none to turn off)")
     ap.add_argument("--mlat-log-cmd", help=argparse.SUPPRESS)                        # testing only
     ap.add_argument("--state-dir", default=os.environ.get("STATE_DIRECTORY", "/var/lib/fa-funnel"),
                     help="where the CSV files and state live (default /var/lib/fa-funnel)")
@@ -4839,7 +4948,9 @@ def main():
     signal.signal(signal.SIGINT, on_signal)
 
     airspy = None if args.airspy_stats.lower() == "none" else AirspyStats(args.airspy_stats)
-    server = ThreadingHTTPServer((args.listen, args.port), make_handler(col, args.state_dir, col978, mlog, airspy))
+    health = None if args.airspy_health.lower() == "none" else AirspyHealth(args.airspy_health)
+    server = ThreadingHTTPServer((args.listen, args.port),
+                                 make_handler(col, args.state_dir, col978, mlog, airspy, health))
     server.daemon_threads = True
     workers = [
         threading.Thread(target=resilient(readsb_worker, "readsb reader", stop),
