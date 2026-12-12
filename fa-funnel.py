@@ -70,7 +70,7 @@ import traceback
 from array import array
 from collections import Counter, OrderedDict, deque
 
-VERSION = "1.0.28"                               # shown on the page, in the log and by --version
+VERSION = "1.0.29"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -2570,6 +2570,7 @@ tr.fresh td{animation:fresh 3s ease-out}
 @keyframes fresh{from{background:color-mix(in srgb,var(--s2) 22%,transparent)}to{background:transparent}}
 @media (prefers-reduced-motion:reduce){tr.fresh td{animation:none}}
 .feedwrap{margin-top:0}
+#health-wrap{margin-bottom:24px}
 .feedhead{padding:10px 12px 4px}
 .status{color:var(--ink2);font-size:12px;margin-top:24px}
 .sub .ver{white-space:nowrap}

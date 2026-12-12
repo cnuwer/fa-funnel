@@ -1,6 +1,6 @@
 # fa-funnel: what your receiver decodes vs what reaches FlightAware
 
-This guide describes fa-funnel 1.0.28 (December 12, 2026). The version you run is shown on its page; see Updating from an earlier version.
+This guide describes fa-funnel 1.0.29 (December 12, 2026). The version you run is shown on its page; see Updating from an earlier version.
 
 fa-funnel is an independent tool for people who feed FlightAware with PiAware. It is not affiliated with or endorsed by FlightAware.
 
