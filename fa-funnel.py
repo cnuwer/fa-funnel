@@ -70,7 +70,7 @@ import traceback
 from array import array
 from collections import Counter, OrderedDict, deque
 
-VERSION = "1.0.30"                               # shown on the page, in the log and by --version
+VERSION = "1.0.31"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -2589,7 +2589,7 @@ tr.fresh td{animation:fresh 3s ease-out}
 <p class="note2">Rates over the latest 10 seconds (numerical values); the trendlines show the last 10 minutes. Updates every 10 seconds.</p>
 <div class="livegrid" id="live"></div>
 <div id="health-wrap" hidden><h3 class="h3gap">Airspy health (firmware counters)</h3>
-<p class="note2" id="health-note">Counted by the Airspy itself (custom Airspy R2 firmware, read by airspy_stats), in blocks of samples. Lost: never sent to the computer. Corrupted: sent after being overwritten. Late: sent while being overwritten. Hot: a sample within 3 dB of full scale (tuner overload). Clip: a sample at the ADC's limits. A few lost blocks and a clip around a decoder start or stop are normal; counts while streaming steadily point to a problem.</p>
+<p class="note2" id="health-note">Counted by the Airspy itself (custom Airspy R2 firmware, read by airspy_stats), in blocks of samples. Lost: never sent to the computer. Corrupted: sent after being overwritten. Late: sent while being overwritten. Hot: a sample within 3 dB of full scale (tuner overload). Clip: a sample at the ADC's limits. Stall restarts: the stream stopped and the firmware restarted it (should stay 0). A few lost blocks and a clip around a decoder start or stop are normal; counts while streaming steadily point to a problem.</p>
 <p class="note2" id="health-sites"></p>
 <div class="tablewrap"><table id="health"></table></div></div>
 <div class="tablewrap feedwrap"><div class="feedhead"><h3>Latest dozen aircraft reported to FlightAware</h3></div><table id="feed"></table></div>
@@ -3096,6 +3096,7 @@ function healthChip(hl){
   if(!iv)return [true,"Airspy firmware: connected"];
   const lost=iv.skipped+iv.overrun,hw=iv.fifo+iv.dma_errors,secs=Math.round(d.interval.seconds);
   if(hw)return [false,"Airspy hardware errors: "+nf(hw)+" in "+secs+" s"];
+  if(iv.stall_restarts)return [false,"Airspy stream stalled: restarted "+nf(iv.stall_restarts)+" time"+(iv.stall_restarts===1?"":"s")+" in "+secs+" s"];
   if(lost&&!iv.stream_starts)return [false,"Airspy lost "+nf(lost)+" block"+(lost===1?"":"s")+" in "+secs+" s"];
   if(iv.stream_starts)return [true,"Airspy stream restarted"];
   return [true,"Airspy firmware: no lost samples"];
@@ -3114,7 +3115,7 @@ function renderHealth(){
       const bits=[who+": "+(d.online?(d.streaming?"streaming":"not streaming"):"off USB")];
       if(d.rate_hz)bits.push((d.rate_hz/1e6).toFixed(d.rate_hz%1e6?3:0)+" MSPS"+(d.packed?" packed":""));
       if(d.uptime_s!=null)bits.push("up "+durText(d.uptime_s));
-      if(d.watchdog)bits.push("watchdog "+(d.watchdog.enabled?"on":"off")+", "+nf(d.watchdog.resets)+" reset"+(d.watchdog.resets===1?"":"s")+(d.watchdog.faults?", "+nf(d.watchdog.faults)+" fault"+(d.watchdog.faults===1?"":"s"):""));
+      if(d.watchdog)bits.push("watchdog "+(d.watchdog.enabled?"on":"off")+", "+nf(d.watchdog.resets)+" reset"+(d.watchdog.resets===1?"":"s")+(d.watchdog.faults?", "+nf(d.watchdog.faults)+" fault"+(d.watchdog.faults===1?"":"s"):"")+(d.watchdog.stall_reset?", last one for a stalled stream":""));
       if(stale)bits.push("not updated for "+durText(hl.age));
       notes.push(bits.join(", "));
       if(d.interval)rows.push({who:who,win:"last "+Math.round(d.interval.seconds)+" s",c:d.interval.counts});
@@ -3132,7 +3133,8 @@ function renderHealth(){
     ["Hot","",r=>r.c.hot==null?"–":nf(r.c.hot)+(r.c.dma_blocks?" ("+(100*r.c.hot/r.c.dma_blocks).toFixed(r.c.hot&&r.c.hot*1e4<r.c.dma_blocks?4:2)+"%)":"")],
     ["Clip hi / lo","",r=>z(r.c.clip_hi)+" / "+z(r.c.clip_lo)],
     ["FIFO / DMA errors","",r=>z(r.c.fifo)+" / "+z(r.c.dma_errors)],
-    ["Stream starts","",r=>z(r.c.stream_starts)]],
+    ["Stream starts","",r=>z(r.c.stream_starts)],
+    ["Stall restarts","",r=>z(r.c.stall_restarts)]],
     rows,r=>r.who+" · "+r.win,"No counters yet");
 }
 function renderLive(){
