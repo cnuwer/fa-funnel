@@ -71,7 +71,7 @@ import traceback
 from array import array
 from collections import Counter, OrderedDict, deque
 
-VERSION = "1.0.34"                               # shown on the page, in the log and by --version
+VERSION = "1.0.35"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -101,8 +101,11 @@ FIELDS = FIELDS + DIAG_FIELDS
 # running: the period's average median slice level, floor (10th percentile; the page's noise
 # level from 1.0.33, since aircraft lift the median on a busy antenna), busiest 1% (99th
 # percentile) in dBFS and DC offset in ADC codes, and how many slices they rest on.
-# Blank without the meter.
-RF_FIELDS = ["rf_median_dbfs", "rf_floor_dbfs", "rf_top_dbfs", "rf_dc_codes", "rf_slices"]
+# Blank without the meter. From 1.0.35, rf_ref_dbfs is the Airspy's own noise level (measured once
+# with a 50-ohm terminator, sudo fa-funnel --rf-reference measure) in effect for the period,
+# blank when there is none or it was taken at other settings; the page shows the noise level's
+# height above it. Averaged over the slices that had one.
+RF_FIELDS = ["rf_median_dbfs", "rf_floor_dbfs", "rf_top_dbfs", "rf_dc_codes", "rf_slices", "rf_ref_dbfs"]
 FIELDS = FIELDS + RF_FIELDS
 TEXT_FIELDS = ("start_utc", "decoder")
 MLAT_BYTES = MLAT_MAGIC.to_bytes(6, "big")
@@ -1153,14 +1156,18 @@ class Bucket(TrackMinutes):
         self.fa_pos_rep = 0     # position reports repeating the aircraft's previous position
         self.diag_partial = False   # those two began partway through (update to 1.0.19)
         self.rf = [0, 0.0, 0.0, 0.0, 0.0]   # RF level: slices, then median, floor, top, DC x slices
+        self.rf_ref = [0, 0.0]              # slices with a receiver reference, and reference x slices
         self._tm_init()
 
-    def add_rf(self, slices, median, floor, top, dc):
+    def add_rf(self, slices, median, floor, top, dc, ref=None):
         self.rf[0] += slices
         self.rf[1] += median * slices
         self.rf[2] += floor * slices
         self.rf[3] += top * slices
         self.rf[4] += dc * slices
+        if ref is not None:
+            self.rf_ref[0] += slices
+            self.rf_ref[1] += ref * slices
 
     def rf_row(self):
         n = self.rf[0]
@@ -1168,7 +1175,8 @@ class Bucket(TrackMinutes):
             return {k: None for k in RF_FIELDS}
         return {"rf_median_dbfs": round(self.rf[1] / n, 2), "rf_floor_dbfs": round(self.rf[2] / n, 2),
                 "rf_top_dbfs": round(self.rf[3] / n, 2), "rf_dc_codes": round(self.rf[4] / n, 2),
-                "rf_slices": n}
+                "rf_slices": n,
+                "rf_ref_dbfs": round(self.rf_ref[1] / self.rf_ref[0], 2) if self.rf_ref[0] > 0 else None}
 
     def add_df(self, dfn, dfu):
         for d, n in dfn.items():
@@ -1264,7 +1272,7 @@ class Bucket(TrackMinutes):
                      "fa_posac": sorted(self.fa_posac), "posac_partial": self.posac_partial,
                      "decoders": sorted(self.decoders), "fa_data": sorted(self.fa_data),
                      "fa_pos_rep": self.fa_pos_rep, "diag_partial": self.diag_partial,
-                     "rf": list(self.rf)},
+                     "rf": list(self.rf), "rf_ref": list(self.rf_ref)},
                     **self.track_json())
 
     @classmethod
@@ -1288,6 +1296,9 @@ class Bucket(TrackMinutes):
             rf = d.get("rf")
             if isinstance(rf, list) and len(rf) == 5:
                 b.rf = [int(rf[0])] + [float(x) for x in rf[1:]]
+            rr = d.get("rf_ref")
+            if isinstance(rr, list) and len(rr) == 2:
+                b.rf_ref = [int(rr[0]), float(rr[1])]
             b.track_from_json(d)
             return b
         except (KeyError, TypeError, ValueError, IndexError, AttributeError):
@@ -1842,22 +1853,29 @@ class Collector:
         """Add each new airspy_stats interval's RF levels (custom firmware's meter) to the hour
         and the day, weighted by the slices measured. airspy_stats rewrites its file every
         interval, so the file's own time tells a new interval from one already counted. With
-        more than one Airspy, the first with a reading counts."""
+        more than one Airspy, the first with a reading counts. While --rf-reference measure
+        runs, with a terminator in place of the antenna, intervals are skipped; the receiver
+        reference in effect, if it holds at the current settings, goes in with each interval."""
         health = getattr(self, "health", None)
         hl = health.read() if health else None
         if not hl or hl.get("time") is None or hl["time"] == getattr(self, "rf_seen", None):
             return
         self.rf_seen = hl["time"]
+        rr = getattr(self, "rf_ref", None)
+        if rr and rr.measuring():
+            return
         for dev in hl["devices"]:
             rf = (dev.get("interval") or {}).get("rf") if dev.get("online") else None
             try:
                 if rf and rf.get("slices") and rf.get("median_dbfs") is not None:
                     vals = (int(rf["slices"]), float(rf["median_dbfs"]), float(rf["floor_dbfs"]),
                             float(rf["top_dbfs"]), float(rf["dc_codes"]))
+                    st = rr.status(hl, getattr(getattr(self, "decoder_watch", None), "found", None)) if rr else None
+                    ref = float(st["dbfs"]) if st and st.get("valid") else None
                     with self.lock:
                         self._roll(time.time())
-                        self.hour.add_rf(*vals)
-                        self.day.add_rf(*vals)
+                        self.hour.add_rf(*vals, ref=ref)
+                        self.day.add_rf(*vals, ref=ref)
                     return
             except (TypeError, ValueError, KeyError):
                 continue
@@ -2646,8 +2664,9 @@ tr.fresh td{animation:fresh 3s ease-out}
 <p class="note2">Rates over the latest 10 seconds (numerical values); the trendlines show the last 10 minutes. Updates every 10 seconds.</p>
 <div class="livegrid" id="live"></div>
 <div id="health-wrap" hidden><h3 class="h3gap">Airspy health (firmware counters)</h3>
-<p class="note2" id="health-note">Counted by the Airspy itself (custom Airspy R2 firmware, read by airspy_stats), in blocks of samples. Lost: never sent to the computer. Corrupted: sent after being overwritten. Late: sent while being overwritten. Hot: a sample within 3 dB of full scale (tuner overload). Clip: a sample at the ADC's limits. Stall restarts: the stream stopped and the firmware restarted it (should stay 0). Noise / busiest 1%: levels the firmware measures at the ADC: the noise level (the quietest 10% of the time, which leaves out aircraft) and the level reached in the busiest 1% of the time (aircraft). On a healthy Airspy every loss and error count stays at 0, starts and stops included; firmware before patches 0009 and 0010 also counted a few lost blocks and a clip around a decoder start or stop.</p>
+<p class="note2" id="health-note">Counted by the Airspy itself (custom Airspy R2 firmware, read by airspy_stats), in blocks of samples. Lost: never sent to the computer. Corrupted: sent after being overwritten. Late: sent while being overwritten. Hot: a sample within 3 dB of full scale (tuner overload). Clip: a sample at the ADC's limits. Stall restarts: the stream stopped and the firmware restarted it (should stay 0). Noise / busiest 1%: levels the firmware measures at the ADC: the noise level (the quietest 10% of the time, which leaves out aircraft) and the level reached in the busiest 1% of the time (aircraft). Busiest 1% above noise: the gap between the two, in dB. Noise above Airspy's own: how far the antenna side (sky, LNA, cable and any interference) lifts the noise level over the Airspy's own noise, measured once with a 50-ohm terminator in place of the antenna. Airspy's cost: the sensitivity the Airspy's own noise costs, which shrinks as that gap grows. On a healthy Airspy every loss and error count stays at 0, starts and stops included; firmware before patches 0009 and 0010 also counted a few lost blocks and a clip around a decoder start or stop.</p>
 <p class="note2" id="health-sites"></p>
+<p class="note2" id="health-ref" hidden></p>
 <div class="tablewrap"><table id="health"></table></div></div>
 <div class="tablewrap feedwrap"><div class="feedhead"><h3>Latest dozen aircraft reported to FlightAware</h3></div><table id="feed"></table></div>
 <div id="stations-wrap" hidden><h3 class="h3gap">Ground stations heard (last 10 minutes)</h3>
@@ -2689,6 +2708,7 @@ tr.fresh td{animation:fresh 3s ease-out}
 <div class="card" id="c-passed"></div>
 <div class="card" id="c-yield"></div>
 <div class="card wide" id="c-rf" hidden></div>
+<div class="card wide" id="c-snr" hidden></div>
 <div class="card wide" id="c-df" hidden></div>
 </div>
 <div id="mlat-section" hidden>
@@ -2711,6 +2731,8 @@ tr.fresh td{animation:fresh 3s ease-out}
 <div class="card" id="c-p4"></div>
 <div class="card wide" id="c-p6"></div>
 <div class="card wide" id="c-p10" hidden></div>
+<div class="card" id="c-p11" hidden></div>
+<div class="card" id="c-p12" hidden></div>
 <div class="card wide" id="c-pdf" hidden></div>
 </div>
 </div>
@@ -3027,7 +3049,12 @@ const CFG={
     ["c-rf",(rr=>({title:"Noise level at the Airspy",desc:"Hourly average of the noise level the custom firmware measures at the ADC: the quietest 10% of the time, which leaves out aircraft, in dBFS. At the same gain, lower means less noise reaching the receiver; hover for the median and the busiest 1% of the hour (aircraft and any interference) and the DC offset",signed:true,fmt:v=>v.toFixed(1)+" dBFS",
       empty:"No complete hours with RF levels in this range yet.",
       extra:i=>{const r=rr[i];return r&&r.rf_top_dbfs!=null?"median "+r.rf_median_dbfs.toFixed(1)+" · busiest 1% "+r.rf_top_dbfs.toFixed(1)+" dBFS · DC "+(r.rf_dc_codes>=0?"+":"−")+Math.abs(r.rf_dc_codes).toFixed(1)+" codes":null;},
-      series:[{name:"noise level",color:"--s1",values:val(r=>r.rf_floor_dbfs)}]}))(val(r=>r))]],
+      series:[{name:"noise level",color:"--s1",values:val(r=>r.rf_floor_dbfs)}]}))(val(r=>r))],
+    ["c-snr",(rr=>({title:"Signal and noise in dB",desc:"Busiest 1% above noise: how far the busiest 1% of the hour (mostly aircraft) rises above the noise level. Noise above the Airspy's own: how far the antenna side (sky, LNA, cable and any interference) lifts the noise level over the Airspy's own noise, from a reference measured once with a 50-ohm terminator (sudo fa-funnel --rf-reference measure). The bigger that gap, the less the Airspy itself costs in sensitivity; a rise in it with no change of gain means more noise arriving from the antenna side",fmt:v=>v.toFixed(1)+" dB",
+      empty:"No complete hours with RF levels in this range yet.",
+      extra:i=>{const r=rr[i];if(!r||r.rf_ref_dbfs==null||r.rf_floor_dbfs==null)return null;const c=costDb(r.rf_floor_dbfs-r.rf_ref_dbfs);return c!=null?"the Airspy's own noise costs "+costText(c)+" of sensitivity":null;},
+      series:[{name:"busiest 1% above noise",color:"--s1",values:val(r=>r.rf_top_dbfs!=null&&r.rf_floor_dbfs!=null?r.rf_top_dbfs-r.rf_floor_dbfs:null)}]
+        .concat(rr.some(r=>r&&r.rf_ref_dbfs!=null)?[{name:"noise above the Airspy's own",color:"--s3",values:val(r=>r.rf_ref_dbfs!=null&&r.rf_floor_dbfs!=null?r.rf_floor_dbfs-r.rf_ref_dbfs:null)}]:[])}))(val(r=>r))]],
   compare:[
     ["FlightAware"],
     ["Track minutes sent to FlightAware",r=>r.rs_track_min>0?r.track_min_matched:null],
@@ -3062,7 +3089,11 @@ const CFG={
     ["c-p4",{title:"Position messages decoded (readsb)",desc:"ADS-B position messages per hour; the cleanest measure of what each decoder gets from the same antenna",fmt:nf,diff:"pct",series:pair(r=>r.rs_positions)}],
     ["c-p6",{title:"Unverified replies",desc:"Messages not tied to a confirmed aircraft, per hour",fmt:nf,diff:"pct",series:pair(r=>r.rs_ap_unverified)}],
     ["c-p10",{title:"Noise level at the Airspy",desc:"Hourly average of each site's noise level (the quietest 10% of the time) from the custom firmware's meter, in dBFS; at the same gain, lower means less noise reaching the ADC",signed:true,fmt:v=>v.toFixed(1)+" dBFS",diff:"db",
-      empty:"No hours with RF levels from both sites in this range yet.",series:pair(r=>r.rf_floor_dbfs)}]],
+      empty:"No hours with RF levels from both sites in this range yet.",series:pair(r=>r.rf_floor_dbfs)}],
+    ["c-p11",{title:"Busiest 1% above noise",desc:"How far each site's busiest 1% of the hour (mostly aircraft) rises above its noise level, from the custom firmware's meter",fmt:v=>v.toFixed(1)+" dB",diff:"db",
+      empty:"No hours with RF levels from both sites in this range yet.",series:pair(r=>r.rf_top_dbfs!=null&&r.rf_floor_dbfs!=null?r.rf_top_dbfs-r.rf_floor_dbfs:null)}],
+    ["c-p12",{title:"Noise above the Airspy's own",desc:"How far each site's noise level sits above its own Airspy's noise, from each site's 50-ohm terminator reference (sudo fa-funnel --rf-reference measure)",fmt:v=>v.toFixed(1)+" dB",diff:"db",
+      empty:"No hours with a receiver reference on both sites in this range yet.",series:pair(r=>r.rf_ref_dbfs!=null&&r.rf_floor_dbfs!=null?r.rf_floor_dbfs-r.rf_ref_dbfs:null)}]],
  },
  "978":{
   title:"dump978 → FlightAware",dec:"dump978",src:"dump978",faup:"faup978",csv:"uat_",
@@ -3203,13 +3234,26 @@ function healthChip(hl){
   return [true,"Airspy firmware: no lost samples"];
 }
 function durText(s){s=Math.max(0,Math.round(s));return s>=86400?Math.floor(s/86400)+"d "+Math.floor(s%86400/3600)+"h":s>=3600?Math.floor(s/3600)+"h "+two(Math.floor(s%3600/60))+"m":s>=60?Math.floor(s/60)+"m "+two(s%60)+"s":s+" s";}
+/* the sensitivity the Airspy's own noise costs, with the noise level `a` dB above it */
+function costDb(a){return a==null||!(a>0)?null:-10*Math.log10(1-Math.pow(10,-a/10));}
+function costText(c){return c<1?c.toFixed(2)+" dB":c.toFixed(1)+" dB";}
+function refApplies(ref,d){return !!ref&&ref.valid&&ref.dbfs!=null&&!ref.measuring&&(!ref.serial||!d.serial||ref.serial===d.serial);}
+function refText(site,ref,hasRf){
+  if(!ref)return hasRf?site+": no receiver reference yet. With a 50-ohm terminator to hand, run sudo fa-funnel --rf-reference measure there.":"";
+  if(ref.measuring)return site+": measuring the receiver reference now, with a terminator in place of the antenna; RF levels stay out of the hours meanwhile.";
+  const when=ref.time_utc?" on "+ref.time_utc.slice(0,10):"",at=[ref.gain,ref.rate_hz?(ref.rate_hz/1e6)+" MSPS":null,ref.decoder].filter(Boolean).join(", ");
+  const how=ref.how==="measured"?"measured with a 50-ohm terminator":"entered by hand";
+  if(!ref.valid)return site+": receiver reference "+ref.dbfs.toFixed(1)+" dBFS not in use: "+ref.why+". Measure again at the current settings: sudo fa-funnel --rf-reference measure.";
+  return site+": the Airspy's own noise level is "+ref.dbfs.toFixed(1)+" dBFS, "+how+when+(at?" ("+at+")":"")+".";
+}
 function renderHealth(){
   const wrap=$("health-wrap");if(!DATA){wrap.hidden=true;return;}
   const mine=LIVE?LIVE.health:null,theirs=PEER?PEER.health:null;
+  const myRef=LIVE?LIVE.rf_reference:null,theirRef=PEER?PEER.rf_reference:null;
   if(BAND!=="1090"||(!healthDev(mine)&&!healthDev(theirs))){wrap.hidden=true;return;}
   wrap.hidden=false;
-  const rows=[],notes=[];
-  const add=(site,hl)=>{
+  const rows=[],notes=[],refs=[];
+  const add=(site,hl,ref)=>{
     if(!hl)return;const many=hl.devices.length>1,stale=healthStale(hl);
     for(const d of hl.devices){
       const who=site+(many?" ("+d.serial.slice(-4)+")":"");
@@ -3221,12 +3265,15 @@ function renderHealth(){
       if(d.interval&&d.interval.rf&&d.interval.rf.dc_codes!=null)bits.push("DC "+(d.interval.rf.dc_codes>=0?"+":"−")+Math.abs(d.interval.rf.dc_codes).toFixed(1)+" codes");
       if(stale)bits.push("not updated for "+durText(hl.age));
       notes.push(bits.join(", "));
-      if(d.interval)rows.push({who:who,win:"last "+Math.round(d.interval.seconds)+" s",c:d.interval.counts,rf:d.interval.rf});
-      rows.push({who:who,win:d.uptime_s!=null?"since it started ("+durText(d.uptime_s)+")":"since it started",c:d.device,rf:d.rf});
+      const rr=refApplies(ref,d)?ref:null;
+      if(d.interval)rows.push({who:who,win:"last "+Math.round(d.interval.seconds)+" s",c:d.interval.counts,rf:d.interval.rf,ref:rr});
+      rows.push({who:who,win:d.uptime_s!=null?"since it started ("+durText(d.uptime_s)+")":"since it started",c:d.device,rf:d.rf,ref:rr});
     }
+    const t=refText(site,ref,hl.devices.some(d=>d.rf&&d.rf.floor_dbfs!=null));if(t)refs.push(t);
   };
-  add(DATA.site,mine);if(PEER)add(PEER.site,theirs);
+  add(DATA.site,mine,myRef);if(PEER)add(PEER.site,theirs,theirRef);
   $("health-sites").textContent=notes.join(" · ");
+  $("health-ref").textContent=refs.join(" · ");$("health-ref").hidden=!refs.length;
   const z=v=>v==null?"–":nf(v);
   table($("health"),"Site · window",[
     ["Sent","",r=>z(r.c.sent)],
@@ -3238,7 +3285,10 @@ function renderHealth(){
     ["FIFO / DMA errors","",r=>z(r.c.fifo)+" / "+z(r.c.dma_errors)],
     ["Stream starts","",r=>z(r.c.stream_starts)],
     ["Stall restarts","",r=>z(r.c.stall_restarts)],
-    ["Noise / busiest 1%","",r=>r.rf&&r.rf.floor_dbfs!=null?r.rf.floor_dbfs.toFixed(1)+" / "+r.rf.top_dbfs.toFixed(1)+" dBFS":"–"]],
+    ["Noise / busiest 1%","",r=>r.rf&&r.rf.floor_dbfs!=null?r.rf.floor_dbfs.toFixed(1)+" / "+r.rf.top_dbfs.toFixed(1)+" dBFS":"–"],
+    ["Busiest 1% above noise","",r=>r.rf&&r.rf.floor_dbfs!=null&&r.rf.top_dbfs!=null?(r.rf.top_dbfs-r.rf.floor_dbfs).toFixed(1)+" dB":"–"],
+    ["Noise above Airspy's own","",r=>!r.ref||!r.rf||r.rf.floor_dbfs==null?"–":(r.rf.floor_dbfs-r.ref.dbfs).toFixed(1)+" dB"],
+    ["Airspy's cost","",r=>{if(!r.ref||!r.rf||r.rf.floor_dbfs==null)return "–";const c=costDb(r.rf.floor_dbfs-r.ref.dbfs);return c==null?"–":costText(c);}]],
     rows,r=>r.who+" · "+r.win,"No counters yet");
 }
 function renderLive(){
@@ -3804,6 +3854,7 @@ function render(){
   const base={xs:xs,period:P,notes:notes};
   for(const [id,c] of cfg.charts(val))lineChart($(id),Object.assign({},base,c));
   $("c-rf").hidden=BAND!=="1090"||!DD.hourly.some(r=>r.rf_floor_dbfs!=null);
+  $("c-snr").hidden=$("c-rf").hidden;
   renderMlat(xs,rows,base);
   renderPeerCharts(xs,rows,base);
   LASTBASE={xs:xs,rows:rows,base:base};renderDf();
@@ -3864,7 +3915,7 @@ function renderPeerCharts(xs,rows,base){
   const sec=$("peer-section");
   if(!DATA.peer){sec.hidden=true;return;}
   sec.hidden=false;
-  const p=PD(),ids=["c-p1","c-p2","c-p3","c-p4","c-p5","c-p6","c-p7","c-p8","c-p9","c-p10"];
+  const p=PD(),ids=["c-p1","c-p2","c-p3","c-p4","c-p5","c-p6","c-p7","c-p8","c-p9","c-p10","c-p11","c-p12"];
   const used=new Set(CFG[BAND].peerCharts(()=>[]).map(c=>c[0]));     // 978 has fewer charts
   for(const id of ids)$(id).hidden=!used.has(id);
   if(!p){$("peer-title").textContent="Comparison site";
@@ -3880,6 +3931,8 @@ function renderPeerCharts(xs,rows,base){
   for(const [id,c] of CFG[BAND].peerCharts(pair))lineChart($(id),Object.assign({},base,c,c.diff?{diff:{mode:c.diff,label:A+" vs "+B}}:{}));
   // RF levels need the custom Airspy firmware on at least one site
   if(used.has("c-p10"))$("c-p10").hidden=!(D().hourly.some(r=>r.rf_floor_dbfs!=null)||p.hourly.some(r=>r.rf_floor_dbfs!=null));
+  if(used.has("c-p11"))$("c-p11").hidden=$("c-p10").hidden;
+  if(used.has("c-p12"))$("c-p12").hidden=!(D().hourly.some(r=>r.rf_ref_dbfs!=null)||p.hourly.some(r=>r.rf_ref_dbfs!=null));
 }
 
 /* ---------- loading ---------- */
@@ -4104,6 +4157,7 @@ class DecoderWatch:
         self.seen = None                        # what the last look found, for the page
         self.ever = False                       # a known decoder has been seen since start
         self.settings = None                    # [{"name", "items"}] for the page, from 1.0.34
+        self.found = None                       # decoder_settings() as last read
         self.saved = None                       # {decoder: {key: text}} as last recorded
         self.pend_set = {}                      # decoder -> (settings, since) while a change waits
 
@@ -4156,6 +4210,7 @@ class DecoderWatch:
         new ones hold for a minute: each decoder is compared with its own last settings, so a
         switch back from stream1090 with a different gain is marked too."""
         found = decoder_settings(self.proc)
+        self.found = found                      # for the receiver reference's gain check, from 1.0.35
         self.settings = [{"name": n, "items": [t for _, t in kv]} for n, kv in sorted(found.items())]
         path = os.path.join(self.col.state_dir, self.SETTINGS_FILE)
         if self.saved is None:
@@ -4317,6 +4372,295 @@ class AirspyHealth:
             self.state = text
 
 
+RF_REF_FILE = "rf_reference.json"
+RF_MEASURING_FILE = "rf_reference.measuring"
+
+
+def receiver_cost_db(above):
+    """The sensitivity the receiver's own noise costs, in dB, when the noise level sits `above`
+    dB over the receiver's own (terminated) noise level: 10·log10(total / (total − own)).
+    15 dB above costs about 0.1 dB, 10 dB about 0.5 dB, 6 dB about 1.3 dB."""
+    if above is None or above <= 0:
+        return None
+    return -10 * math.log10(1 - 10 ** (-above / 10))
+
+
+def health_device(hl):
+    """The Airspy whose RF levels count, as Collector._feed_rf picks it: the first online one
+    with a reading, else the first online one, else the first listed."""
+    devs = (hl or {}).get("devices") or []
+    for d in devs:
+        rf = (d.get("interval") or {}).get("rf") if d.get("online") else None
+        if rf and rf.get("slices") and rf.get("median_dbfs") is not None:
+            return d
+    return next((d for d in devs if d.get("online")), devs[0] if devs else None)
+
+
+def decoder_gain(found):
+    """(decoder, gain text such as "gain 19") of the running decoder, from decoder_settings();
+    (None, None) when none is running or processes can't be seen."""
+    for name in sorted(found or {}):
+        kv = dict(found[name])
+        if "gain" in kv:
+            return name, kv["gain"]
+    return (sorted(found)[0], None) if found else (None, None)
+
+
+def _msps(hz):
+    return f"{float(hz) / 1e6:g} MSPS"
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except PermissionError:                    # someone else's process (root's): it exists
+        return True
+    except OSError:
+        return False
+    return True
+
+
+class RfReference:
+    """The Airspy's own noise level, the reference for the noise level on the page: measured
+    once with a 50-ohm terminator in place of the antenna (sudo fa-funnel --rf-reference
+    measure) or entered by hand, and kept in the state directory. The noise level's height
+    above it is how far the antenna side (sky, LNA, cable, interference) lifts the noise over
+    the receiver's own, and from that follows how much sensitivity the receiver itself costs.
+    It holds only at the gain, sample rate and decoder it was taken at and, once measured, on
+    that Airspy; otherwise the page says why and the hours get no reference."""
+
+    def __init__(self, state_dir):
+        self.path = os.path.join(state_dir, RF_REF_FILE)
+        self.mark = os.path.join(state_dir, RF_MEASURING_FILE)
+        self.cache = (None, None)
+
+    def get(self):
+        try:
+            mtime = os.stat(self.path).st_mtime
+        except OSError:
+            self.cache = (None, None)
+            return None
+        if self.cache[0] != mtime:
+            try:
+                with open(self.path) as f:
+                    d = json.load(f)
+                if not (isinstance(d, dict) and isinstance(d.get("dbfs"), (int, float))):
+                    d = None
+            except (OSError, ValueError):
+                d = None
+            self.cache = (mtime, d)
+        return self.cache[1]
+
+    def measuring(self, now=None):
+        """True while --rf-reference measure runs, so its terminated minutes stay out of the
+        hours. A marker left by a measurement that died is ignored."""
+        try:
+            age = (time.time() if now is None else now) - os.stat(self.mark).st_mtime
+            with open(self.mark) as f:
+                pid = int(json.load(f).get("pid", 0))
+        except (OSError, ValueError, AttributeError, TypeError):
+            return False
+        return age < 3600 and pid > 0 and _pid_alive(pid)
+
+    def status(self, hl, found):
+        """For the page and the hours: the reference's own fields, plus "valid" (it applies at
+        the current settings), "why" when it doesn't and "measuring"; None without one."""
+        ref, measuring = self.get(), self.measuring()
+        if ref is None:
+            return {"dbfs": None, "valid": False, "measuring": True} if measuring else None
+        out = {k: ref.get(k) for k in ("dbfs", "how", "serial", "gain", "decoder", "rate_hz",
+                                       "time_utc", "spread_db")}
+        out["measuring"] = measuring
+        why = []
+        dev = health_device(hl)
+        if dev is not None:
+            ser = ref.get("serial")
+            if ser and dev.get("serial") and dev["serial"] != ser:
+                why.append("measured on Airspy …" + str(ser)[-4:])
+            try:
+                if ref.get("rate_hz") and dev.get("rate_hz") and int(dev["rate_hz"]) != int(ref["rate_hz"]):
+                    why.append("taken at " + _msps(ref["rate_hz"]))
+            except (TypeError, ValueError):
+                pass
+        if found is not None:
+            name, gain = decoder_gain(found)
+            if name and ref.get("decoder") and name != ref["decoder"]:
+                why.append("taken with " + str(ref["decoder"]))
+            elif gain and ref.get("gain") and gain != ref["gain"]:
+                why.append("taken at " + str(ref["gain"]))
+        out["valid"] = not why
+        out["why"] = "; ".join(why) or None
+        return out
+
+
+def rf_reference_status(col, hl):
+    rr = getattr(col, "rf_ref", None)
+    return rr.status(hl, getattr(getattr(col, "decoder_watch", None), "found", None)) if rr else None
+
+
+def _utc(t, fmt="%Y-%m-%dT%H:%M:%SZ"):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime(fmt)
+
+
+def _save_json(path, d):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=1)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def _rf_interval(path):
+    """airspy_stats's latest interval: (file time, device, rf) for the Airspy whose RF levels
+    count, or None without a reading."""
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        dev = health_device(d)
+        rf = (dev.get("interval") or {}).get("rf") if dev else None
+        if d.get("time") is None or not rf or not rf.get("slices") or rf.get("floor_dbfs") is None:
+            return None
+        return float(d["time"]), dev, rf
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def run_rf_reference(value, state_dir, health_path, proc="/proc", seconds=60,
+                     ask=input, say=print, clock=time.time, nap=time.sleep):
+    """sudo fa-funnel --rf-reference measure | <dBFS> | none. Returns the exit status."""
+    path = os.path.join(state_dir, RF_REF_FILE)
+    mark = os.path.join(state_dir, RF_MEASURING_FILE)
+    v = str(value).strip().lower()
+    found = decoder_settings(proc)
+    name, gain = decoder_gain(found)
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        if v == "none":
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                say("There was no receiver reference to remove.")
+                return 0
+            append_note(state_dir, "notes.csv", "Receiver reference removed", "note")
+            say("Receiver reference removed.")
+            return 0
+        got = _rf_interval(health_path) if health_path and health_path.lower() != "none" else None
+        if v != "measure":
+            try:
+                dbfs = float(value)
+            except ValueError:
+                say("--rf-reference takes measure, a level in dBFS such as -61.5, or none.")
+                return 2
+            if not -120 < dbfs < 0:
+                say(f"{dbfs:g} dBFS is out of range: the Airspy's noise level reads between about -120 and 0 dBFS.")
+                return 2
+            rate = got[1].get("rate_hz") if got else None
+            _save_json(path, {"dbfs": round(dbfs, 2), "how": "entered", "serial": None, "gain": gain,
+                              "decoder": name, "rate_hz": rate, "time_utc": _utc(clock())})
+            append_note(state_dir, "notes.csv", f"Receiver reference set by hand: {dbfs:.1f} dBFS", "note")
+            at = ", ".join(x for x in (name, gain, _msps(rate) if rate else None) if x)
+            say(f"Saved: {dbfs:.1f} dBFS, entered by hand" + (f", for {at}" if at else "") + ".")
+            if got:
+                above = got[2]["floor_dbfs"] - dbfs
+                say(f"The noise level is {got[2]['floor_dbfs']:.1f} dBFS now, {above:.1f} dB above it.")
+            return 0
+    except PermissionError as e:
+        say(f"Not allowed to write in {state_dir} ({e.strerror}): run it with sudo.")
+        return 1
+
+    # measure
+    if not got:
+        say(f"No RF levels in {health_path}. Measuring needs the custom Airspy R2 firmware (patch 0012 "
+            "or later) with airspy_stats -j running, and the decoder streaming from the Airspy.")
+        return 1
+    t_live, dev, rf = got
+    serial, rate = dev.get("serial"), dev.get("rate_hz")
+    live_floor = float(rf["floor_dbfs"])
+    step = float((dev.get("interval") or {}).get("seconds") or 10)
+    at = ", ".join(x for x in (name, gain, _msps(rate) if rate else None) if x)
+    say(f"Airspy …{str(serial)[-4:]}" + (f" ({at})" if at else "") + f": noise level {live_floor:.1f} dBFS now.")
+
+    def collect(after, need):
+        """airspy_stats's intervals that started after `after`, until they cover `need` seconds."""
+        out, seen, deadline = [], t_live, clock() + need + 3 * step + 30
+        while clock() < deadline:
+            g = _rf_interval(health_path)
+            if g and g[0] != seen:
+                seen = g[0]
+                secs = float((g[1].get("interval") or {}).get("seconds") or step)
+                if g[1].get("serial") != serial:
+                    raise RuntimeError("the Airspy changed partway through")
+                if g[0] - secs >= after:
+                    out.append((secs, g[2]))
+                    say(f"  noise level {g[2]['floor_dbfs']:.1f} dBFS, busiest 1% {g[2]['top_dbfs']:.1f} dBFS")
+                    if sum(x[0] for x in out) >= need:
+                        return out
+            nap(1)
+        return out
+
+    try:
+        _save_json(mark, {"pid": os.getpid(), "started_utc": _utc(clock())})
+    except PermissionError as e:
+        say(f"Not allowed to write in {state_dir} ({e.strerror}): run it with sudo.")
+        return 1
+    saved = False
+    try:
+        say("fa-funnel leaves RF levels out of its hours until this finishes. Decoding stops while the antenna is off.")
+        ask("Unscrew the antenna cable from the Airspy and fit the 50-ohm terminator, then press Enter: ")
+        t0 = clock()
+        say(f"Measuring for {seconds} s…")
+        got = collect(t0, seconds)
+        if len(got) < 2:
+            say("Too few readings from airspy_stats. Nothing saved.")
+            return 1
+        n = sum(int(r["slices"]) for _, r in got)
+        floor = sum(float(r["floor_dbfs"]) * int(r["slices"]) for _, r in got) / n
+        top = sum(float(r["top_dbfs"]) * int(r["slices"]) for _, r in got) / n
+        spread = max(float(r["floor_dbfs"]) for _, r in got) - min(float(r["floor_dbfs"]) for _, r in got)
+        if top - floor > 3.0:
+            say(f"Signals are still coming in: the busiest 1% sits {top - floor:.1f} dB above the noise level, "
+                "so the antenna seems to be connected still. Nothing saved.")
+            return 1
+        _save_json(path, {"dbfs": round(floor, 2), "how": "measured", "serial": serial, "gain": gain,
+                          "decoder": name, "rate_hz": rate, "time_utc": _utc(t0),
+                          "seconds": round(sum(s for s, _ in got), 1), "spread_db": round(spread, 2)})
+        saved = True
+        append_note(state_dir, "notes.csv", f"Receiver reference measured with a 50-ohm terminator: "
+                    f"{floor:.1f} dBFS (antenna off for it)", "note", when=t0)
+        say(f"Saved: the Airspy's own noise level is {floor:.1f} dBFS.")
+        if spread > 0.5:
+            say(f"It moved {spread:.1f} dB between readings; measuring again would firm it up.")
+        above = live_floor - floor
+        cost = receiver_cost_db(above)
+        say(f"Before the terminator, the noise level sat {above:.1f} dB above it"
+            + (f": the Airspy's own noise costs about {cost:.2f} dB of sensitivity." if cost is not None else "."))
+        while True:
+            ask("Reconnect the antenna cable, then press Enter: ")
+            back = collect(clock(), 0.1)
+            if not back:
+                say("No reading from airspy_stats yet.")
+                continue
+            f_back = float(back[-1][1]["floor_dbfs"])
+            if f_back - floor < 1.0 and above >= 1.0:
+                say(f"The noise level is still {f_back:.1f} dBFS, the terminator's level: check the antenna cable is on.")
+                continue
+            say(f"Antenna back: noise level {f_back:.1f} dBFS, {f_back - floor:.1f} dB above the Airspy's own.")
+            return 0
+    except KeyboardInterrupt:
+        say("\nStopped. " + ("The reference was saved. " if saved else "Nothing saved. ")
+            + "Reconnect the antenna cable if it's still off.")
+        return 130
+    except (RuntimeError, OSError) as e:
+        say(f"Stopped: {e}. " + ("The reference was saved." if saved else "Nothing saved."))
+        return 1
+    finally:
+        try:
+            os.remove(mark)
+        except OSError:
+            pass
+
+
 def make_handler(col, state_dir, col978=None, mlog=None, airspy=None, health=None):
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code, ctype, body, shared=False, filename=None):
@@ -4344,6 +4688,7 @@ def make_handler(col, state_dir, col978=None, mlog=None, airspy=None, health=Non
                 hl = health.read() if health else None
                 if hl:
                     snap["health"] = hl         # so a comparison site can show it too
+                    snap["rf_reference"] = rf_reference_status(col, hl)
                 self._send(200, "application/json", json.dumps(snap).encode(), shared=True)
             elif path == "/live.json":
                 live = col.live_snapshot()
@@ -4357,6 +4702,7 @@ def make_handler(col, state_dir, col978=None, mlog=None, airspy=None, health=Non
                 hl = health.read() if health else None
                 if hl:
                     live["health"] = hl
+                    live["rf_reference"] = rf_reference_status(col, hl)
                 self._send(200, "application/json", json.dumps(live).encode(), shared=True)
             elif path == "/stations.json" and col978:
                 # same-origin only: station distances would give away the receiver's location
@@ -5219,6 +5565,11 @@ def main():
     ap.add_argument("--airspy-health", default="/run/airspy-stats/stats.json", metavar="PATH",
                     help="airspy_stats's JSON file (airspy_stats -j, custom Airspy R2 firmware), for the "
                          "Airspy health card (default: %(default)s; none to turn off)")
+    ap.add_argument("--rf-reference", metavar="measure|DBFS|none",
+                    help="the Airspy's own noise level, for the page's noise figures: measure walks you "
+                         "through fitting a 50-ohm terminator in place of the antenna for a minute; or give "
+                         "a level in dBFS measured elsewhere; none removes it. Run with sudo, then exit")
+    ap.add_argument("--rf-seconds", type=int, default=60, help=argparse.SUPPRESS)    # testing only
     ap.add_argument("--mlat-log-cmd", help=argparse.SUPPRESS)                        # testing only
     ap.add_argument("--state-dir", default=os.environ.get("STATE_DIRECTORY", "/var/lib/fa-funnel"),
                     help="where the CSV files and state live (default /var/lib/fa-funnel)")
@@ -5254,6 +5605,9 @@ def main():
         run_check(args.readsb_host, args.readsb_port, args.faup_cmd, max(5, args.check), args.aircraft_json)
         return
 
+    if args.rf_reference:
+        sys.exit(run_rf_reference(args.rf_reference, args.state_dir, args.airspy_health,
+                                  seconds=max(20, args.rf_seconds)))
     if args.note:
         try:
             when = parse_when(args.at) if args.at else None
@@ -5288,6 +5642,7 @@ def main():
     airspy = None if args.airspy_stats.lower() == "none" else AirspyStats(args.airspy_stats)
     health = None if args.airspy_health.lower() == "none" else AirspyHealth(args.airspy_health)
     col.health = health                         # RF levels into the hourly and daily rows
+    col.rf_ref = RfReference(args.state_dir)    # the Airspy's own noise level, from 1.0.35
     server = ThreadingHTTPServer((args.listen, args.port),
                                  make_handler(col, args.state_dir, col978, mlog, airspy, health))
     server.daemon_threads = True
