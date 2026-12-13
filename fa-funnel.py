@@ -70,7 +70,7 @@ import traceback
 from array import array
 from collections import Counter, OrderedDict, deque
 
-VERSION = "1.0.32"                               # shown on the page, in the log and by --version
+VERSION = "1.0.33"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -97,8 +97,9 @@ FIELDS = FIELDS + ["fa_aircraft_pos", "decoder"]
 DIAG_FIELDS = ["fa_reports_pos_repeat", "fa_nopos_1report", "fa_nopos_2to4", "fa_nopos_nonicao", "fa_nopos_nodata"]
 FIELDS = FIELDS + DIAG_FIELDS
 # From 1.0.32, with the custom Airspy R2 firmware's RF level meter (patch 0012) and airspy_stats
-# running: the period's average noise level (median slice), floor (10th percentile), busiest 1%
-# (99th percentile) in dBFS and DC offset in ADC codes, and how many slices they rest on.
+# running: the period's average median slice level, floor (10th percentile; the page's noise
+# level from 1.0.33, since aircraft lift the median on a busy antenna), busiest 1% (99th
+# percentile) in dBFS and DC offset in ADC codes, and how many slices they rest on.
 # Blank without the meter.
 RF_FIELDS = ["rf_median_dbfs", "rf_floor_dbfs", "rf_top_dbfs", "rf_dc_codes", "rf_slices"]
 FIELDS = FIELDS + RF_FIELDS
@@ -2641,7 +2642,7 @@ tr.fresh td{animation:fresh 3s ease-out}
 <p class="note2">Rates over the latest 10 seconds (numerical values); the trendlines show the last 10 minutes. Updates every 10 seconds.</p>
 <div class="livegrid" id="live"></div>
 <div id="health-wrap" hidden><h3 class="h3gap">Airspy health (firmware counters)</h3>
-<p class="note2" id="health-note">Counted by the Airspy itself (custom Airspy R2 firmware, read by airspy_stats), in blocks of samples. Lost: never sent to the computer. Corrupted: sent after being overwritten. Late: sent while being overwritten. Hot: a sample within 3 dB of full scale (tuner overload). Clip: a sample at the ADC's limits. Stall restarts: the stream stopped and the firmware restarted it (should stay 0). Noise / busiest 1%: levels the firmware measures at the ADC, the noise level and the level reached in the busiest 1% of the time (aircraft). On a healthy Airspy every loss and error count stays at 0, starts and stops included; firmware before patches 0009 and 0010 also counted a few lost blocks and a clip around a decoder start or stop.</p>
+<p class="note2" id="health-note">Counted by the Airspy itself (custom Airspy R2 firmware, read by airspy_stats), in blocks of samples. Lost: never sent to the computer. Corrupted: sent after being overwritten. Late: sent while being overwritten. Hot: a sample within 3 dB of full scale (tuner overload). Clip: a sample at the ADC's limits. Stall restarts: the stream stopped and the firmware restarted it (should stay 0). Noise / busiest 1%: levels the firmware measures at the ADC: the noise level (the quietest 10% of the time, which leaves out aircraft) and the level reached in the busiest 1% of the time (aircraft). On a healthy Airspy every loss and error count stays at 0, starts and stops included; firmware before patches 0009 and 0010 also counted a few lost blocks and a clip around a decoder start or stop.</p>
 <p class="note2" id="health-sites"></p>
 <div class="tablewrap"><table id="health"></table></div></div>
 <div class="tablewrap feedwrap"><div class="feedhead"><h3>Latest dozen aircraft reported to FlightAware</h3></div><table id="feed"></table></div>
@@ -3019,10 +3020,10 @@ const CFG={
     ["c-passed",{title:"Track minutes reaching FlightAware",desc:"Share of aircraft-minutes with a readsb position that also had a position sent to FlightAware",unit:"%",minTop:100,zoom:true,fmt:v=>v.toFixed(1)+"%",
       series:[{name:"track passed",color:"--s3",values:val(tmPassed)}]}],
     ["c-yield",{title:"Aircraft passed to FlightAware",desc:"Aircraft reported ÷ aircraft heard, per hour; falls when the decoder adds noise",unit:"%",minTop:100,zoom:true,fmt:v=>v.toFixed(1)+"%",series:[{name:"passed",color:"--s3",values:val(passed)}]}],
-    ["c-rf",(rr=>({title:"Noise level at the Airspy",desc:"Hourly average of the noise level the custom firmware measures at the ADC, in dBFS. At the same gain, lower means less noise reaching the receiver; hover for the busiest 1% of the hour (aircraft and any interference) and the DC offset",signed:true,fmt:v=>v.toFixed(1)+" dBFS",
+    ["c-rf",(rr=>({title:"Noise level at the Airspy",desc:"Hourly average of the noise level the custom firmware measures at the ADC: the quietest 10% of the time, which leaves out aircraft, in dBFS. At the same gain, lower means less noise reaching the receiver; hover for the median and the busiest 1% of the hour (aircraft and any interference) and the DC offset",signed:true,fmt:v=>v.toFixed(1)+" dBFS",
       empty:"No complete hours with RF levels in this range yet.",
-      extra:i=>{const r=rr[i];return r&&r.rf_top_dbfs!=null?"busiest 1%: "+r.rf_top_dbfs.toFixed(1)+" dBFS · DC "+(r.rf_dc_codes>=0?"+":"−")+Math.abs(r.rf_dc_codes).toFixed(1)+" codes":null;},
-      series:[{name:"noise level",color:"--s1",values:val(r=>r.rf_median_dbfs)}]}))(val(r=>r))]],
+      extra:i=>{const r=rr[i];return r&&r.rf_top_dbfs!=null?"median "+r.rf_median_dbfs.toFixed(1)+" · busiest 1% "+r.rf_top_dbfs.toFixed(1)+" dBFS · DC "+(r.rf_dc_codes>=0?"+":"−")+Math.abs(r.rf_dc_codes).toFixed(1)+" codes":null;},
+      series:[{name:"noise level",color:"--s1",values:val(r=>r.rf_floor_dbfs)}]}))(val(r=>r))]],
   compare:[
     ["FlightAware"],
     ["Track minutes sent to FlightAware",r=>r.rs_track_min>0?r.track_min_matched:null],
@@ -3056,8 +3057,8 @@ const CFG={
     ["c-p9",{title:"Aircraft reported without a position",desc:"Aircraft per hour reported without a position; FlightAware's Other is lower: it files some under MLAT or UAT and leaves some out",fmt:nf,diff:"abs",series:pair(faOther)}],
     ["c-p4",{title:"Position messages decoded (readsb)",desc:"ADS-B position messages per hour; the cleanest measure of what each decoder gets from the same antenna",fmt:nf,diff:"pct",series:pair(r=>r.rs_positions)}],
     ["c-p6",{title:"Unverified replies",desc:"Messages not tied to a confirmed aircraft, per hour",fmt:nf,diff:"pct",series:pair(r=>r.rs_ap_unverified)}],
-    ["c-p10",{title:"Noise level at the Airspy",desc:"Hourly average of each site's noise level from the custom firmware's meter, in dBFS; at the same gain, lower means less noise reaching the ADC",signed:true,fmt:v=>v.toFixed(1)+" dBFS",diff:"db",
-      empty:"No hours with RF levels from both sites in this range yet.",series:pair(r=>r.rf_median_dbfs)}]],
+    ["c-p10",{title:"Noise level at the Airspy",desc:"Hourly average of each site's noise level (the quietest 10% of the time) from the custom firmware's meter, in dBFS; at the same gain, lower means less noise reaching the ADC",signed:true,fmt:v=>v.toFixed(1)+" dBFS",diff:"db",
+      empty:"No hours with RF levels from both sites in this range yet.",series:pair(r=>r.rf_floor_dbfs)}]],
  },
  "978":{
   title:"dump978 → FlightAware",dec:"dump978",src:"dump978",faup:"faup978",csv:"uat_",
@@ -3200,7 +3201,7 @@ function renderHealth(){
     ["FIFO / DMA errors","",r=>z(r.c.fifo)+" / "+z(r.c.dma_errors)],
     ["Stream starts","",r=>z(r.c.stream_starts)],
     ["Stall restarts","",r=>z(r.c.stall_restarts)],
-    ["Noise / busiest 1%","",r=>r.rf&&r.rf.median_dbfs!=null?r.rf.median_dbfs.toFixed(1)+" / "+r.rf.top_dbfs.toFixed(1)+" dBFS":"–"]],
+    ["Noise / busiest 1%","",r=>r.rf&&r.rf.floor_dbfs!=null?r.rf.floor_dbfs.toFixed(1)+" / "+r.rf.top_dbfs.toFixed(1)+" dBFS":"–"]],
     rows,r=>r.who+" · "+r.win,"No counters yet");
 }
 function renderLive(){
@@ -3765,7 +3766,7 @@ function render(){
   const notes=notesWithNumbers();
   const base={xs:xs,period:P,notes:notes};
   for(const [id,c] of cfg.charts(val))lineChart($(id),Object.assign({},base,c));
-  $("c-rf").hidden=BAND!=="1090"||!DD.hourly.some(r=>r.rf_median_dbfs!=null);
+  $("c-rf").hidden=BAND!=="1090"||!DD.hourly.some(r=>r.rf_floor_dbfs!=null);
   renderMlat(xs,rows,base);
   renderPeerCharts(xs,rows,base);
   LASTBASE={xs:xs,rows:rows,base:base};renderDf();
@@ -3841,7 +3842,7 @@ function renderPeerCharts(xs,rows,base){
   const pair=f=>[{name:A,color:"--site",values:rows.map(r=>r==null?null:f(r))},{name:B,color:"--peer",values:prow.map(r=>r==null?null:f(r))}];
   for(const [id,c] of CFG[BAND].peerCharts(pair))lineChart($(id),Object.assign({},base,c,c.diff?{diff:{mode:c.diff,label:A+" vs "+B}}:{}));
   // RF levels need the custom Airspy firmware on at least one site
-  if(used.has("c-p10"))$("c-p10").hidden=!(D().hourly.some(r=>r.rf_median_dbfs!=null)||p.hourly.some(r=>r.rf_median_dbfs!=null));
+  if(used.has("c-p10"))$("c-p10").hidden=!(D().hourly.some(r=>r.rf_floor_dbfs!=null)||p.hourly.some(r=>r.rf_floor_dbfs!=null));
 }
 
 /* ---------- loading ---------- */
