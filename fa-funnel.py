@@ -52,6 +52,7 @@ Standard library only; Python 3.8+. Not affiliated with or endorsed by FlightAwa
 
 import argparse
 import bisect
+import configparser
 import csv
 import datetime
 import json
@@ -70,7 +71,7 @@ import traceback
 from array import array
 from collections import Counter, OrderedDict, deque
 
-VERSION = "1.0.33"                               # shown on the page, in the log and by --version
+VERSION = "1.0.34"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -1973,6 +1974,7 @@ class Collector:
             "today_partial": day_partial,           # today's totals miss part of the day
             "today_df_partial": bool(getattr(self.day, "df_partial", False)),
             "decoder": getattr(getattr(self, "decoder_watch", None), "seen", None),
+            "decoder_settings": getattr(getattr(self, "decoder_watch", None), "settings", None),
             "vs_yesterday": compare,
             "hourly": hourly,
             "daily": self._read_rows("daily", 120),
@@ -2516,6 +2518,7 @@ h3{font-size:14px;font-weight:600;margin:0}
 .h3gap{margin:20px 0 8px}
 .sub,.note2{color:var(--ink2);margin:0 0 14px;font-size:13px}
 .chips{display:flex;gap:8px;flex-wrap:wrap}
+.decset{margin-top:10px}.decset b{color:var(--ink)}.decset .dif{color:var(--ink);font-weight:600;text-decoration:underline dotted}
 .chip{display:inline-flex;align-items:center;gap:6px;background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:4px 12px;font-size:13px}
 .chip .ic{font-weight:700}
 .chip.ok .ic{color:var(--good)}
@@ -2637,6 +2640,7 @@ tr.fresh td{animation:fresh 3s ease-out}
 <div class="seg band" id="band" role="group" aria-label="Frequency band" hidden><button type="button" data-b="1090">1090 MHz</button><button type="button" data-b="978">978 MHz UAT</button></div></div>
 <div class="chips" id="chips" aria-live="polite"></div>
 </header>
+<p class="note2 decset" id="decset" hidden></p>
 
 <h2>Right now</h2>
 <p class="note2">Rates over the latest 10 seconds (numerical values); the trendlines show the last 10 minutes. Updates every 10 seconds.</p>
@@ -3122,6 +3126,39 @@ const CFG={
     ["c-p6",{title:"Ground station uplinks",desc:"Uplinks each site decoded per hour; the same towers, so these should track closely",fmt:nf,diff:"pct",series:pair(r=>r.up_messages)}]],
  },
 };
+
+/* ---------- decoder settings, this site and the comparison site ---------- */
+let DSKEY="";
+function decSettings(){
+  const el=$("decset");
+  const own=BAND==="1090"?((LIVE&&LIVE.decoder&&LIVE.decoder.settings)||(DATA&&DATA.decoder_settings)||null):null;
+  const peer=BAND==="1090"&&DATA&&DATA.peer&&PEER&&!PEERERR?(PEER.decoder_settings||null):null;
+  const key=JSON.stringify([BAND,own,peer,DATA&&DATA.site,PEER&&PEER.site]);
+  if(key===DSKEY)return;DSKEY=key;el.textContent="";
+  if(!(own&&own.length)&&!(peer&&peer.length)){el.hidden=true;return;}
+  el.hidden=false;
+  el.title="Read from the running decoder's command line, and for stream1090 from its device file; addresses, files and serial numbers are left out. A change that holds for a minute is recorded as an event and marked on the charts.";
+  const flat=l=>JSON.stringify((l||[]).map(d=>[d.name,d.items]));
+  const items=(l,name)=>{const d=(l||[]).find(x=>x.name===name);return d?new Set(d.items):null;};
+  // one site: "eyeinthesky: airspy_adsb, gain 19, 20 MSPS, ..."; items the other site lacks stand out
+  const site=(nm,l,other)=>{
+    h("b",null,nm+": ",el);
+    (l||[]).forEach((d,k)=>{
+      if(k)el.appendChild(document.createTextNode(" + "));
+      const o=items(other,d.name);
+      el.appendChild(document.createTextNode(d.name+(d.items.length?", ":"")));
+      d.items.forEach((t,j)=>{if(j)el.appendChild(document.createTextNode(", "));const diff=o&&!o.has(t);
+        const s=h("span",diff?"dif":null,t,el);if(diff)s.title="Differs from the other site";});
+    });
+  };
+  el.appendChild(document.createTextNode("Decoder settings · "));
+  if(own&&own.length)site(D().site,own,peer);
+  if(peer&&peer.length){
+    el.appendChild(document.createTextNode(" · "));
+    if(own&&own.length&&flat(own)===flat(peer)){h("b",null,PEER.site+": ",el);el.appendChild(document.createTextNode("the same"));}
+    else site(PEER.site,peer,own);
+  }
+}
 
 /* ---------- status chips ---------- */
 let CHIPKEY="";
@@ -3751,7 +3788,7 @@ function render(){
   const heading=DD.site+" · "+cfg.title;document.title=heading;$("title").textContent=heading;
   $("sub").textContent="What "+cfg.dec+" decodes, next to what PiAware reports to FlightAware. Hours and days are UTC. ";
   if(DATA.version)h("span","ver","fa-funnel "+DATA.version,$("sub"));
-  chips();
+  chips();decSettings();
   const by=new Map(DD.hourly.map(r=>[r.start_epoch,r]));
   const end=DD.current_hour.start_epoch-P;
   const last24=[];for(let k=23;k>=0;k--){const r=by.get(end-k*P);last24.push(r&&!r.partial?r:null);}
@@ -3869,13 +3906,170 @@ async function loadData(){
   render();renderStations();
 }
 async function loadStations(){if(BAND!=="978")return;try{STATIONS=await getJSON("stations.json");}catch(e){}renderStations();}
-async function loadLive(){try{LIVE=await getJSON("live.json");renderLive();chips();}catch(e){}loadStations();}
+async function loadLive(){try{LIVE=await getJSON("live.json");renderLive();chips();decSettings();}catch(e){}loadStations();}
 let rt=null;window.addEventListener("resize",()=>{clearTimeout(rt);rt=setTimeout(()=>{render();renderLive();},200);});
 loadData().then(loadLive);setInterval(loadData,60000);setInterval(loadLive,10000);
 </script>
 </body>
 </html>
 """
+
+
+# ------------------------------------------------- decoder settings, for the page and the event log
+
+def _short(v, n=24):
+    """A setting's value as shown: printable, and cut short."""
+    v = "".join(c for c in str(v) if c.isprintable()).strip()
+    return v[:n]
+
+
+def _flag_args(args, takes, booleans):
+    """Single-letter options from a command line: {letter: value or True}, plus unknown letters.
+    A letter in `takes` reads the next word (or the rest of its own word) as its value."""
+    vals, unknown, i = {}, [], 0
+    while i < len(args):
+        a = args[i]
+        if len(a) >= 2 and a[0] == "-" and a[1] != "-":
+            fl = a[1]
+            if fl in takes:
+                if len(a) > 2:
+                    vals[fl] = a[2:]
+                elif i + 1 < len(args):
+                    i += 1
+                    vals[fl] = args[i]
+                else:
+                    vals[fl] = ""
+            elif all(c in booleans for c in a[1:]):
+                for c in a[1:]:
+                    vals[c] = True
+            else:
+                unknown.append(a[:2])
+                if len(a) == 2 and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                    i += 1                          # its value, whatever it is, stays off the page
+        i += 1
+    return vals, unknown
+
+
+def airspy_adsb_settings(args):
+    """airspy_adsb's settings from its command line, as (key, text) pairs in display order.
+    Listen and push addresses, the stats file and the serial number are left out."""
+    vals, unknown = _flag_args(args, takes="stgfeCEPwmRDclSo", booleans="xnrpbvh")
+    v = {k: _short(x) for k, x in vals.items() if x is not True}
+    out = []
+    if "g" in v: out.append(("gain", "gain " + v["g"]))
+    if "m" in v: out.append(("rate", v["m"] + " MSPS"))
+    if vals.get("p") is True: out.append(("p", "packed"))
+    if "e" in v: out.append(("e", "preamble filter " + v["e"]))
+    if "C" in v: out.append(("C", "CPU target " + v["C"] + "%"))
+    if "E" in v: out.append(("E", "max preamble filter " + v["E"]))
+    if "P" in v: out.append(("P", "non-CRC preamble filter " + v["P"]))
+    if "w" in v: out.append(("w", "whitelist " + v["w"]))
+    if "f" in v: out.append(("f", "FEC " + v["f"] + (" bit" if v["f"] == "1" else " bits")))
+    if vals.get("x") is True: out.append(("x", "DX mode"))
+    if vals.get("n") is True: out.append(("n", "verbatim"))
+    if vals.get("r") is True: out.append(("r", "IF bandwidth 4 MHz"))
+    if "R" in v: out.append(("R", "RSSI " + v["R"]))
+    if "D" in v: out.append(("D", "ignores DF " + v["D"]))
+    if vals.get("b") is True: out.append(("b", "bias tee"))
+    if "t" in v: out.append(("t", "timeout " + v["t"] + " s"))
+    if "o" in v: out.append(("o", "-o " + v["o"]))
+    for u in unknown:
+        out.append(("?" + u, u))
+    return out
+
+
+def stream1090_settings(args):
+    """stream1090's settings: -s and -u from its command line, and the gain and bias tee from
+    the device file named by -d. The device's serial number is left out."""
+    vals, unknown = _flag_args(args, takes="sudf", booleans="qvah")
+    v = {k: _short(x) for k, x in vals.items() if x is not True}
+    out = []
+    ini = {}
+    path = vals.get("d")
+    if isinstance(path, str) and path:
+        cp = configparser.ConfigParser(inline_comment_prefixes=("#", ";"), interpolation=None)
+        try:
+            with open(path) as f:
+                text = f.read()
+            try:
+                cp.read_string(text)
+            except configparser.MissingSectionHeaderError:
+                cp.read_string("[device]\n" + text)
+            for sec in cp.sections():
+                for k, x in cp.items(sec):
+                    ini[k.lower()] = x
+        except (OSError, configparser.Error, UnicodeDecodeError):
+            out.append(("gain", "gain unknown (" + os.path.basename(path) + " not readable)"))
+    for k in ("linearity_gain", "sensitivity_gain", "gain"):
+        if k in ini:
+            out.append(("gain", ("sensitivity gain " if k == "sensitivity_gain" else "gain ") + _short(ini[k])))
+            break
+    if "s" in v and "u" in v:
+        out.append(("rate", v["s"] + " MSPS in, " + v["u"] + " MHz out"))
+    elif "s" in v:
+        out.append(("rate", v["s"] + " MSPS"))
+    if vals.get("q") is True: out.append(("q", "IQ FIR filter"))
+    if "f" in v: out.append(("f", "FIR filter from a file"))
+    if str(ini.get("bias_tee", "")).strip().lower() in ("1", "true", "yes", "on"):
+        out.append(("b", "bias tee"))
+    freq = ini.get("frequency")
+    try:
+        if freq is not None and abs(float(freq) - 1090e6) > 1:
+            out.append(("freq", f"{float(freq) / 1e6:g} MHz"))
+    except ValueError:
+        pass
+    for u in unknown:
+        out.append(("?" + u, u))
+    return out
+
+
+def decoder_settings(proc="/proc"):
+    """{decoder: [(key, text), ...]} for each known decoder running: airspy_adsb, stream1090."""
+    found = {}
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return found
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "comm")) as f:
+                comm = f.read().strip()
+            name = next((k for k in DecoderWatch.KNOWN if comm == k or comm.startswith(k)), None)
+            if not name or name in found:
+                continue
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+            if not argv or not os.path.basename(argv[0]).startswith(name):
+                continue                        # a shell or wrapper that only names it
+            found[name] = (airspy_adsb_settings if name == "airspy_adsb" else stream1090_settings)(argv[1:])
+        except (OSError, UnicodeDecodeError):
+            continue                            # the process ended while we looked
+    return found
+
+
+def settings_change(old, new):
+    """What changed between two {key: text} settings, in words: "gain 19 → 21", "DX mode on"."""
+    def between(a, b):
+        wa, wb = a.split(), b.split()
+        i = 0
+        while i < min(len(wa), len(wb)) and wa[i] == wb[i]:
+            i += 1
+        j = 0
+        while j < min(len(wa), len(wb)) - i and wa[-1 - j] == wb[-1 - j]:
+            j += 1
+        head, tail = " ".join(wa[:i]), " ".join(wa[len(wa) - j:]) if j else ""
+        mid = " ".join(wa[i:len(wa) - j]) + " → " + " ".join(wb[i:len(wb) - j])
+        return " ".join(x for x in (head, mid, tail) if x)
+    out = []
+    for k, t in new.items():
+        if k not in old:
+            out.append(t + " on" if t in ("packed", "DX mode", "verbatim", "bias tee", "IQ FIR filter") else t + " (was not set)")
+        elif old[k] != t:
+            out.append(between(old[k], t))
+    for k, t in old.items():
+        if k not in new:
+            out.append(t + " off" if t in ("packed", "DX mode", "verbatim", "bias tee", "IQ FIR filter") else t + " (no longer set)")
+    return out
 
 
 def running_names(proc="/proc"):
@@ -3909,6 +4103,9 @@ class DecoderWatch:
         self.next = 0.0
         self.seen = None                        # what the last look found, for the page
         self.ever = False                       # a known decoder has been seen since start
+        self.settings = None                    # [{"name", "items"}] for the page, from 1.0.34
+        self.saved = None                       # {decoder: {key: text}} as last recorded
+        self.pend_set = {}                      # decoder -> (settings, since) while a change waits
 
     def which(self):
         names = running_names(self.proc)
@@ -3927,6 +4124,10 @@ class DecoderWatch:
         if name:
             self.ever = True
             self.col.note_decoder(name)
+        try:
+            self.check_settings(now)
+        except Exception:
+            log("error while reading the decoder's settings (carrying on):\n" + traceback.format_exc())
         if self.current is None:
             self.current = name
             return
@@ -3947,6 +4148,49 @@ class DecoderWatch:
             log(text)
             self.col.event(text, quiet_for=0, when=since)
             self.current, self.pending = name, None
+
+    SETTINGS_FILE = "decoder_settings.json"
+
+    def check_settings(self, now):
+        """Shows the running decoder's settings, and records an event when they change and the
+        new ones hold for a minute: each decoder is compared with its own last settings, so a
+        switch back from stream1090 with a different gain is marked too."""
+        found = decoder_settings(self.proc)
+        self.settings = [{"name": n, "items": [t for _, t in kv]} for n, kv in sorted(found.items())]
+        path = os.path.join(self.col.state_dir, self.SETTINGS_FILE)
+        if self.saved is None:
+            try:
+                with open(path) as f:
+                    self.saved = {n: dict(kv) for n, kv in json.load(f).items()}
+            except (OSError, ValueError, AttributeError, TypeError):
+                self.saved = {}
+        changed = False
+        for name, kv in found.items():
+            cur = dict(kv)
+            old = self.saved.get(name)
+            if old is None:                     # first sight: on record, listed but not drawn
+                self.saved[name], changed = cur, True
+                self.col.event(f"{name} settings: " + ", ".join(t for _, t in kv),
+                               quiet_for=0, kind="routine", key="settings " + name)
+                continue
+            if cur == old:
+                self.pend_set.pop(name, None)
+                continue
+            p = self.pend_set.get(name)
+            if p is None or p[0] != cur:
+                self.pend_set[name] = (cur, now)
+                continue
+            if now - p[1] >= Collector.BLIP:
+                text = f"{name} settings changed: " + "; ".join(settings_change(old, cur))
+                log(text)
+                self.col.event(text, quiet_for=0, when=p[1], key="settings " + name)
+                self.saved[name], changed = cur, True
+                self.pend_set.pop(name, None)
+        if changed:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({n: list(kv.items()) for n, kv in self.saved.items()}, f)
+            os.replace(tmp, path)
 
 
 class AirspyStats:
@@ -4107,7 +4351,7 @@ def make_handler(col, state_dir, col978=None, mlog=None, airspy=None, health=Non
                     live["airspy"] = airspy.read()
                 w = getattr(col, "decoder_watch", None)
                 if w and w.seen is not None:
-                    live["decoder"] = {"name": w.seen, "ever": w.ever}
+                    live["decoder"] = {"name": w.seen, "ever": w.ever, "settings": w.settings}
                 if col978:
                     live["uat"] = col978.live_snapshot()
                 hl = health.read() if health else None
