@@ -1,6 +1,7 @@
 [Unit]
-Description=fa-funnel: what readsb decodes vs what PiAware reports to FlightAware
-After=network-online.target readsb.service piaware.service
+Description=fa-funnel: what readsb or dump1090-fa decodes vs what PiAware reports to FlightAware
+# Either decoder may be installed; systemd ignores the one that isn't.
+After=network-online.target readsb.service dump1090-fa.service piaware.service
 Wants=network-online.target
 
 [Service]

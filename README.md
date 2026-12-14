@@ -1,12 +1,12 @@
 # fa-funnel: what your receiver decodes vs what reaches FlightAware
 
-This guide describes fa-funnel 1.0.35 (December 13, 2026). The version you run is shown on its page; see Updating from an earlier version.
+This guide describes fa-funnel 1.0.37 (December 14, 2026). The version you run is shown on its page; see Updating from an earlier version.
 
 fa-funnel is an independent tool for people who feed FlightAware with PiAware. It is not affiliated with or endorsed by FlightAware.
 
 ## Quick start
 
-On a receiver running PiAware and a decoder with a Beast output on port 30005, such as readsb, run these commands. fa-funnel needs Python 3.8 or later and nothing else.
+On a receiver running PiAware and a decoder with a Beast output on port 30005, readsb or FlightAware's dump1090-fa, run these commands. fa-funnel needs Python 3.8 or later and nothing else.
 
 ```
 git clone https://github.com/cnuwer/fa-funnel.git
@@ -23,7 +23,7 @@ Then open `http://<receiver>:8091/` in a browser. Options, the two-receiver comp
 
 ## Summary for new users
 
-fa-funnel shows, hour by hour, how much of what your receiver decodes actually reaches FlightAware. It counts the same traffic at two points: what readsb decodes, and what PiAware sends to FlightAware. The gap between the two is where local "improvements" often disappear. If the receiver also runs dump978-fa for 978 MHz UAT, a switch at the top of the page makes the same comparison for that band: what dump978-fa decodes against what PiAware's faup978 sends.
+fa-funnel shows, hour by hour, how much of what your receiver decodes actually reaches FlightAware. It counts the same traffic at two points: what your decoder (readsb or dump1090-fa) decodes, and what PiAware sends to FlightAware. The gap between the two is where local "improvements" often disappear. If the receiver also runs dump978-fa for 978 MHz UAT, a switch at the top of the page makes the same comparison for that band: what dump978-fa decodes against what PiAware's faup978 sends.
 
 ![The top of the fa-funnel page: what readsb decoded next to what PiAware sent to FlightAware for one UTC day](images/today-funnel.png)
 
@@ -66,13 +66,13 @@ fa-funnel reads two streams side by side and totals them per UTC hour and per UT
 
 Everything after PiAware happens on FlightAware's servers, so fa-funnel can measure up to what is sent but not what FlightAware does with it.
 
-**Decoded side (readsb).** fa-funnel connects to readsb's Beast output on port 30005, like any other client, and counts:
+**Decoded side (readsb or dump1090-fa).** fa-funnel connects to the decoder's Beast output on port 30005, like any other client, and counts the same way for either (the page and the log name the one it finds running):
 
 - **Position messages:** ADS-B airborne and surface position messages (DF17 and DF18, type codes 5–18 and 20–22).
 - **Aircraft heard:** unique addresses from messages that state them openly: DF11, DF17 and DF18. An aircraft counts as **ADS-B** if it was heard in DF17 or DF18 (ADS-R and TIS-B relays included), and **Mode S only** if it was heard only in DF11. An all-call reply (DF11) must pass its checksum, and every openly stated address (DF11, DF17 or DF18) counts once it has been heard twice within a minute, the same more-than-one-message rule readsb and PiAware apply before they list or report an aircraft. A real aircraft sends many messages a minute, while noise that error correction turned into a valid-looking message gives a random address once. Address/parity replies (DF0, 4, 5, 16, 20, 21) hide the address in the checksum, so even noise decodes to some address. As in readsb and PiAware, such a reply only counts if its address was heard in DF11, DF17 or DF18 within the last minute. Everything that fails these tests is tallied as **unverified replies**.
-- Mode A/C replies and the MLAT results readsb may forward are ignored.
+- Mode A/C replies and the MLAT results the decoder may forward are ignored.
 
-**FlightAware side (PiAware).** fa-funnel starts a private copy of PiAware's faup1090 helper with PiAware's exact command line, reading the same readsb output. faup1090 is the program that builds PiAware's uploads, so its output is what FlightAware receives. FlightAware's developer has noted that [a second faup1090 copy does not interfere](https://discussions.flightaware.com/t/saving-information-transmitted-to-flightaware-locally/15995) with PiAware. From it, fa-funnel counts:
+**FlightAware side (PiAware).** fa-funnel starts a private copy of PiAware's faup1090 helper with PiAware's exact command line, reading the same decoder output. faup1090 is the program that builds PiAware's uploads, so its output is what FlightAware receives. FlightAware's developer has noted that [a second faup1090 copy does not interfere](https://discussions.flightaware.com/t/saving-information-transmitted-to-flightaware-locally/15995) with PiAware. From it, fa-funnel counts:
 
 - **Reports:** every summary line faup1090 emits. FlightAware's stats page counts these as "positions reported".
 - **Aircraft reported:** unique aircraft in those reports. An aircraft counts as **ADS-B** once one of its reports carries a position, and **no position** if none does. FlightAware's stats page shows nearly the same ADS-B count, to within a few aircraft a day, but a lower Other: on December 10, 2026, fa-funnel counted about 540 aircraft without a position against FlightAware's 389 Other, 24 MLAT and 12 UAT, so about 115 a day fall in no FlightAware category. That is why the page doesn't call them Other. From 1.0.19 the CSV files carry counts meant to show which aircraft FlightAware leaves out (see Table columns).
@@ -268,16 +268,20 @@ On that day, the receiver on stream1090 decoded more DF17 and DF11 messages than
 The fairest test of a decoder or setting is two receivers on one antenna through a splitter, one changed and one left alone. With fa-funnel on both, one page can show the other site beside its own:
 
 1. Install this version on both receivers. Your browser reads the other site's data directly, which needs the current version at both ends. The comparison chip says when the two run different versions.
-2. On the receiver whose page you will open, name the other site in `/etc/default/fa-funnel` and restart:
+2. On the receiver whose page you will open, list the other sites in `/etc/fa-funnel/peers`, one per line: the page address and, if you like, a name for the menu.
 
 ```
-echo 'FA_FUNNEL_OPTS="--peer http://otherbox:8091"' | sudo tee /etc/default/fa-funnel
-sudo systemctl restart fa-funnel
+sudo mkdir -p /etc/fa-funnel
+printf '%s\n' 'http://skyspy:8091 skyspy' 'http://eyeinthesky:8091 eyeinthesky' | sudo tee /etc/fa-funnel/peers
 ```
 
-All options share that one line, so add any others (such as `--keep-days`) inside the same quotes.
+No restart is needed. fa-funnel reads the file again when it changes, and the page's **Compare with** menu, under the title, lists the sites within a minute. A line naming the computer the file is on is skipped, so one file can be copied to every site. `#` starts a comment. The page names the file next to the menu (hover for the format), and before any site is listed it shows the same hint in the menu's place, so nobody needs this guide to find it.
 
-The page then shows a chip saying whether the other site is reachable, a daily table with both sites side by side (each site's decoder, aircraft, track minutes, position reports, and reports and aircraft without a position, sent to FlightAware, and verified messages and Mode S only aircraft, each with the difference, plus unverified replies), and hourly charts on the same hours: aircraft reported, track minutes sent to FlightAware, position reports and reports without a position sent, ADS-B aircraft and Mode S only aircraft heard, Other aircraft reported, position messages decoded and unverified replies, plus a wide chart comparing verified messages by type. Under each chart a difference line shows the gap between the sites hour by hour (in percent, or as a count where the numbers are small), so a gap of a percent or two shows even when the two lines lie on top of each other. Track minutes are the fairest single measure of which receiver gives FlightAware more: the same aircraft, covered for more of their time in range. In these charts violet is the site you are viewing and orange is the other, kept apart from the blue and orange that mean readsb and FlightAware.
+**Choosing a site.** The first site is the default. The menu switches to another, or to "no other site" to hide the comparison. Your browser remembers the choice, and the address carries it as `?peer=eyeinthesky`, so a saved link opens on the same comparison. The comparison is always one site at a time, beside your own.
+
+**The older way.** Before 1.0.37 there was a single `--peer` option in `/etc/default/fa-funnel`, such as `FA_FUNNEL_OPTS="--peer http://otherbox:8091"`. It still works and can be repeated. Sites given that way come first in the menu, and a site in both keeps the name the file gives it.
+
+The page then shows a chip saying whether the other site is reachable, a daily table with both sites side by side (each site's decoder, aircraft, track minutes, position reports, and reports and aircraft without a position, sent to FlightAware, and verified messages and Mode S only aircraft, each with the difference, plus unverified replies), and hourly charts on the same hours: aircraft reported, track minutes sent to FlightAware, position reports and reports without a position sent, ADS-B aircraft and Mode S only aircraft heard, Other aircraft reported, position messages decoded and unverified replies, plus a wide chart comparing verified messages by type. Under each chart a difference line shows the gap between the sites hour by hour (in percent, or as a count where the numbers are small), so a gap of a percent or two shows even when the two lines lie on top of each other. Track minutes are the fairest single measure of which receiver gives FlightAware more: the same aircraft, covered for more of their time in range. In these charts violet is the site you are viewing and orange is the other, kept apart from the blue and orange that mean the decoder and FlightAware. The two sites don't need the same decoder: a readsb site and a dump1090-fa site compare the same way, and charts that name a decoder say "decoder" when the two differ.
 
 ![Four hourly charts comparing two receivers on one antenna, each with a line showing the percentage difference between them](images/two-site-charts.png)
 
@@ -439,6 +443,14 @@ With a comparison site set and dump978-fa on both receivers, the 978 view adds a
 - The `--check` option covers 1090 MHz only.
 - Versions 1.0.15 to 1.0.18 stopped counting faup978's reports at the first one carrying a position after each start, so the 978 FlightAware figures those versions recorded are too low. 1.0.19 fixes this; dump978-fa's own counts were not affected.
 
+## Running with dump1090-fa
+
+From 1.0.37, fa-funnel works with FlightAware's dump1090-fa as well as readsb, with nothing to set. Both serve the same Beast frames on port 30005, both mark the MLAT results they forward the same way, and PiAware runs the same faup1090 against either, so every count means the same thing on both. What changes is the name: the page title, labels, chips, log and `--check` say dump1090-fa, and `--check` reads `/run/dump1090-fa/aircraft.json`.
+
+- **Which decoder.** fa-funnel looks for a running readsb or dump1090 process every 10 seconds. Where the system hides other users' processes, it goes by which decoder's `aircraft.json` is being written. A fork that replaces the dump1090-fa program, such as dump1090x, shows as dump1090-fa; one installed under its own name shows that name. If both run at once, it goes by which one's `aircraft.json` is being written. If it still can't tell, or the decoder runs on another computer, the page says "decoder"; `--decoder-name` sets the name by hand. A switch from one decoder to the other is recorded as an event.
+- **Airspy.** With airspy-conf, airspy\_adsb feeds dump1090-fa (set to `--net-only`) the same way it feeds readsb, so the decoder chip, the lost-buffers chip and the Airspy health card work the same.
+- **Options.** `--decoder-host` and `--decoder-port` replace `--readsb-host` and `--readsb-port`; the old names still work. The CSV files keep their column names (`rs_aircraft` and the like), so history carries over and older comparison sites still read them.
+
 ## Accuracy and limits
 
 The daily "Reports · to FA" should land within a fraction of a percent of FlightAware's "positions reported" total minus ADS-B UAT and MLAT for the same UTC day. On Dec 7 and 8, 2026 it matched within 0.03–0.11% on both receivers, with either decoder. Split the way FlightAware splits it, "With position · to FA" ran 1.1–1.4% above FlightAware's ADS-B positions and the reports without a position 4–6% below its Other positions, because FlightAware moves positions it discards into Other.
@@ -459,7 +471,7 @@ The filtering fa-funnel does capture is PiAware's own. Because it runs the same 
 
 ## Install, check and remove
 
-fa-funnel is one Python script (`fa-funnel.py`, standard library only, Python 3.8 or later) and one systemd unit (`fa-funnel.service`). It needs a decoder with a Beast output on port 30005 and a running PiAware. It changes nothing in readsb, PiAware or graphs1090.
+fa-funnel is one Python script (`fa-funnel.py`, standard library only, Python 3.8 or later) and one systemd unit (`fa-funnel.service`). It needs a decoder with a Beast output on port 30005 (readsb or dump1090-fa) and a running PiAware. It changes nothing in the decoder, PiAware or graphs1090.
 
 Get both files from the [GitHub repository](https://github.com/cnuwer/fa-funnel), by cloning it or downloading the two files, then run these commands in the folder that holds them:
 
@@ -472,7 +484,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now fa-funnel
 ```
 
-2. Check the log with `journalctl -u fa-funnel -f`. You should see a line naming the version and the page address (fa-funnel \<version>: web page on …), then `connected to readsb Beast output`, then `started faup1090 copy:` followed by PiAware's own faup1090 command line.
+2. Check the log with `journalctl -u fa-funnel -f`. You should see a line naming the version and the page address (fa-funnel \<version>: web page on …), then `connected to readsb Beast output` (or `dump1090-fa`), then `started faup1090 copy:` followed by PiAware's own faup1090 command line.
 3. Open `http://<your receiver>:8091/`. The live cards and tiles fill straight away; the charts and heatmap start after the next full UTC hour, changes against yesterday appear after a full day, and the first day shows as partial.
 
 On a receiver with 978 MHz, the log also shows `connected to dump978-fa raw output` and `started faup978 copy:`. On one without dump978-fa, a single line says 978 MHz stays off until it appears, and another notes once that PiAware's faup978 is not running.
@@ -481,7 +493,7 @@ The service runs as PiAware's `piaware` user, with read access to the system log
 
 **Retention.** Nothing is deleted by default, and the files grow slowly: about 3 MB a year for `hourly.csv` (most of it the message-type columns) and about 150 KB a year for `daily.csv`. To cap them, add `--keep-days N` (for `hourly.csv`) or `--keep-daily-days N` (for `daily.csv`) to the options described below. Rows that started more than N days ago are then removed at startup and once a day. The MLAT readings in mlat.csv (about 2 MB a year) follow --keep-days too. The same limits apply to the 978 files (`uat_hourly.csv`, `uat_daily.csv`). Whatever the files hold, the page shows the most recent 32 days of hours and 120 days of days.
 
-Options go in `/etc/default/fa-funnel`, all on one line, for example `FA_FUNNEL_OPTS="--peer http://otherbox:8091 --keep-days 90"`; restart the service after changing it. The options are `--port` (default 8091), `--listen` (default all interfaces), `--readsb-host` and `--readsb-port` (default 127.0.0.1 and 30005), `--uat-host` and `--uat-port` (default 127.0.0.1 and 30978) for dump978-fa, `--no-uat` to leave 978 MHz out entirely, `--no-mlat` to skip reading PiAware's log, `--state-dir`, `--faup-cmd` and `--faup978-cmd` to give the helper commands yourself instead of copying PiAware's, `--peer` for the two-site comparison, `--name` for the site name at the start of the page title (default: the computer's hostname), --airspy-stats for the airspy\_adsb stats file behind the lost-buffers chip (default /run/airspy\_adsb/stats.json; none turns the chip off; without an Airspy there is simply no chip, and the chip shows only while airspy\_adsb is running, so a receiver that switches between airspy\_adsb and stream1090 needs no change here), --airspy-health for the airspy\_stats file behind the Airspy health table (default /run/airspy-stats/stats.json; none turns it off; see Right now), --aircraft-json for the readsb aircraft.json that --check reads (default /run/readsb/aircraft.json), and the two retention options, which also apply to `mlat.csv`. Run `fa-funnel --help` for the full list.
+Options go in `/etc/default/fa-funnel`, all on one line, for example `FA_FUNNEL_OPTS="--peer http://otherbox:8091 --keep-days 90"`; restart the service after changing it. The options are `--port` (default 8091), `--listen` (default all interfaces), `--decoder-host` and `--decoder-port` (default 127.0.0.1 and 30005; `--readsb-host` and `--readsb-port` still work), `--decoder-name` for the decoder's name on the page (default: the one found running), `--uat-host` and `--uat-port` (default 127.0.0.1 and 30978) for dump978-fa, `--no-uat` to leave 978 MHz out entirely, `--no-mlat` to skip reading PiAware's log, `--state-dir`, `--faup-cmd` and `--faup978-cmd` to give the helper commands yourself instead of copying PiAware's, `--peer` for a comparison site (repeatable; the peers file is easier, see Comparing two receivers), `--peers-file` for that file (default /etc/fa-funnel/peers), `--name` for the site name at the start of the page title (default: the computer's hostname), --airspy-stats for the airspy\_adsb stats file behind the lost-buffers chip (default /run/airspy\_adsb/stats.json; none turns the chip off; without an Airspy there is simply no chip, and the chip shows only while airspy\_adsb is running, so a receiver that switches between airspy\_adsb and stream1090 needs no change here), --airspy-health for the airspy\_stats file behind the Airspy health table (default /run/airspy-stats/stats.json; none turns it off; see Right now), --aircraft-json for the decoder's aircraft.json that --check reads (default: the running decoder's, /run/readsb/aircraft.json or /run/dump1090-fa/aircraft.json), and the two retention options, which also apply to `mlat.csv`. Run `fa-funnel --help` for the full list.
 
 **Updating from an earlier version.** Install both files again. Your data stays, and older CSV files gain any new columns automatically. Each version has a number, starting with 1.0.0: the page shows it at the end of the line under the title and in the footer, fa-funnel --version prints it, and the log names it at startup. When a new version starts, the service records "fa-funnel updated to 1.0.0" (with the new number) as an event, so the update is marked on the charts without a note. From 1.0.13, an update no longer makes the hour or day partial, as long as fa-funnel is back within a minute. With a comparison site set, its chip also says when the other site runs a different version.
 
@@ -516,7 +528,7 @@ There's no need to stop the service, and stopping it for more than a minute woul
 
 To restore on a freshly installed system:
 
-1. Install PiAware, readsb and dump978-fa as before, so the `piaware` user exists.
+1. Install PiAware, your decoder (readsb or dump1090-fa) and dump978-fa as before, so the `piaware` user exists.
 2. Install fa-funnel as described above, then stop it with `sudo systemctl stop fa-funnel`.
 3. Unpack the backup, give the files back to the `piaware` user (its user number may differ on the new system), and start the service:
 

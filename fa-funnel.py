@@ -3,7 +3,8 @@
 
 1090 MHz, two inputs side by side:
 
-  readsb       readsb's Beast output (port 30005): every Mode S message by type (DF),
+  decoder      the Beast output (port 30005) of readsb or dump1090-fa (or a fork of either,
+               such as dump1090x): every Mode S message by type (DF),
                position messages, and the aircraft heard, split into ADS-B (DF17/DF18) and
                Mode S only. Addresses of address/parity frames (DF0/4/5/16/20/21) are
                recovered from their checksum; any address must be heard twice within a
@@ -22,8 +23,9 @@ separate uat_* files and shown on the page's 978 view.
 
 Totals are kept per UTC hour and per UTC day (FlightAware's own boundaries), appended to
 hourly.csv and daily.csv (uat_hourly.csv and uat_daily.csv for 978) in the state directory,
-and shown on a built-in web page (default port 8091). Nothing in readsb, dump978-fa,
-PiAware or graphs1090 is changed.
+and shown on a built-in web page (default port 8091). Nothing in readsb, dump1090-fa,
+dump978-fa, PiAware or graphs1090 is changed. The page names the decoder it finds running
+(readsb or dump1090-fa); --decoder-name sets it by hand.
 
 The page also shows MLAT sync counts read from PiAware's log (kept in mlat.csv), live
 rates and the latest reports (/live.json), a status chip for the Airspy's lost USB buffers
@@ -38,12 +40,14 @@ Notes you add with `fa-funnel --note "text" [--at 14:00]` (UTC) go in notes.csv;
 service records its own starts, stops, updates and outages, and PiAware's decoder
 restarts, in events.csv. Both appear on the hourly charts. With --peer
 http://otherbox:8091 the page also compares this site with another fa-funnel;
-data.json and live.json allow that cross-site read.
+data.json and live.json allow that cross-site read. From 1.0.37 there can be several:
+list them in /etc/fa-funnel/peers (or repeat --peer) and pick one from the page's
+"Compare with" menu.
 
 `fa-funnel --check 60` checks the 1090 inputs without touching the running service,
-replays faup1090's and stream1090's acceptance rules on the messages readsb received, and
+replays faup1090's and stream1090's acceptance rules on the messages the decoder passed on, and
 compares the replies' altitudes and identity codes with each aircraft's own. `--capture` records
-readsb's output; `--compare` matches two receivers' captures frame by frame.
+the decoder's output; `--compare` matches two receivers' captures frame by frame.
 `fa-funnel --version` prints the version; the page shows it at the top and bottom, and
 the service records "fa-funnel updated to <version>" as an event when a new version starts.
 
@@ -70,8 +74,9 @@ import time
 import traceback
 from array import array
 from collections import Counter, OrderedDict, deque
+from urllib.parse import urlsplit
 
-VERSION = "1.0.35"                               # shown on the page, in the log and by --version
+VERSION = "1.0.37"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -137,7 +142,76 @@ def crc24(data):
     return c
 
 
-# ---------------------------------------------------------------- readsb side
+# ---------------------------------------------------------------- decoder side (readsb or dump1090-fa)
+
+# The program whose Beast output fa-funnel reads. Only its name changes with it: both serve the
+# same Beast frames on port 30005, both put the same marker on forwarded MLAT results, and
+# PiAware runs the same faup1090 against either. Labels, the log and --check use the name.
+SOURCE = {"name": None, "override": None, "host": "127.0.0.1"}
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0", "")
+SOURCE_JSON = (("readsb", "/run/readsb/aircraft.json"), ("dump1090-fa", "/run/dump1090-fa/aircraft.json"))
+
+
+def source_name():
+    """The decoder's name for labels: --decoder-name, else the one found running, else "decoder"."""
+    return SOURCE["override"] or SOURCE["name"] or "decoder"
+
+
+def _json_fresh(path, now=None, max_age=120):
+    try:
+        return (now or time.time()) - os.stat(path).st_mtime < max_age
+    except OSError:
+        return False
+
+
+def detect_source(names=None, proc="/proc"):
+    """Which program serves the Beast output: "readsb", or a dump1090 by its process name
+    ("dump1090-fa"; a fork keeps its own, such as "dump1090-2400x"). From the running processes,
+    or, where this system hides other users' processes or both run, from which decoder's
+    aircraft.json is being written. None when it can't tell, or the decoder is on another computer."""
+    if SOURCE["host"] not in LOCAL_HOSTS:
+        return None
+    if names is None:
+        names = running_names(proc)
+    found = set()
+    if names is not None:
+        found = {n for n in names if n == "readsb" or n.startswith("dump1090")}
+    if len(found) == 1:
+        return found.pop()
+    fresh = [n for n, path in SOURCE_JSON if _json_fresh(path)]
+    if len(fresh) != 1:
+        return None
+    if not found:
+        return fresh[0]
+    if fresh[0] == "readsb":
+        return "readsb" if "readsb" in found else None
+    dumps = sorted(n for n in found if n.startswith("dump1090"))
+    return dumps[0] if dumps else None
+
+
+def update_source(names=None, proc="/proc"):
+    """Look again; keep the last name found while the decoder is between restarts.
+    Returns (old, new) when a name found replaces a different one, else None."""
+    name = detect_source(names, proc)
+    if not name or name == SOURCE["name"]:
+        return None
+    old, SOURCE["name"] = SOURCE["name"], name
+    return (old, name) if old else None
+
+
+def default_aircraft_json():
+    """The running decoder's aircraft.json, for --check."""
+    name = source_name()
+    paths = dict(SOURCE_JSON)
+    if name.startswith("dump1090"):
+        return paths["dump1090-fa"]
+    if name == "readsb":
+        return paths["readsb"]
+    fresh = [p for _, p in SOURCE_JSON if _json_fresh(p)]
+    if fresh:
+        return fresh[0]
+    return next((p for _, p in SOURCE_JSON if os.path.exists(p)), paths["readsb"])
+
 
 class BeastReader:
     """Incremental Beast-protocol parser. Handles 0x1A escaping and resyncs on garbage."""
@@ -981,7 +1055,7 @@ def note_band(n):
     t = n["text"]
     if "978" in t:
         return "978"
-    if "1090" in t or "readsb" in t:
+    if "1090" in t or "readsb" in t or "decoder connection" in t:
         return "1090"
     return "all"
 
@@ -1422,14 +1496,106 @@ class Band:
 
 
 BAND_1090 = Band("1090", "", Bucket, ("readsb", "faup"),
-                 {"readsb": "readsb connection lost for over a minute", "faup": "faup1090 copy down for over a minute"},
+                 {"readsb": "{dec} connection lost for over a minute", "faup": "faup1090 copy down for over a minute"},
                  ("msgs", "pos", "unv", "reports"), ("reports",), False,
-                 {"readsb": "readsb connection dropped for {s} s", "faup": "faup1090 copy restarted ({s} s)"})
+                 {"readsb": "{dec} connection dropped for {s} s", "faup": "faup1090 copy restarted ({s} s)"})
 BAND_978 = Band("978", "uat_", Bucket978, ("dump978", "faup"),
                 {"dump978": "dump978-fa connection lost for over a minute", "faup": "faup978 copy down for over a minute"},
                 ("msgs", "pos", "up", "reports", "fec", "rssi", "rssin"),
                 ("msgs", "pos", "reports", "fec", "rssi", "rssin"), True,
                 {"dump978": "dump978-fa connection dropped for {s} s", "faup": "faup978 copy restarted ({s} s)"})
+
+
+PEERS_FILE = "/etc/fa-funnel/peers"
+
+
+class Peers:
+    """The sites the page can compare with: each --peer, then the peers file, one site per line
+    as a URL and an optional name ("http://skyspy:8091 skyspy"; # starts a comment). The file is
+    read again whenever it changes, so sites can be added or removed without a restart. A line
+    naming this computer is skipped, so one file can be copied to every site. The first site is
+    the page's default; the page's "Compare with" menu picks among them."""
+
+    def __init__(self, cli=None, path=PEERS_FILE, site=None):
+        self.path = path
+        me = (site or socket.gethostname()).split(".")[0].lower()
+        self.me = {me, socket.gethostname().split(".")[0].lower()}
+        self.cli = [p for p in (self.parse(u, "--peer") for u in (cli or [])) if p]
+        self.file = []
+        self.seen = None                  # (mtime, size) of the file when last read
+        self.lock = threading.Lock()
+
+    def parse(self, line, where):
+        parts = line.split("#", 1)[0].split()
+        if not parts:
+            return None
+        url = parts[0].rstrip("/")
+        u = urlsplit(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            log(f"{where}: not a comparison site URL, skipped: {parts[0]}")
+            return None
+        name = " ".join(parts[1:])
+        if name:
+            return {"url": url, "name": name[:40], "named": True}
+        host = u.hostname
+        if not re.fullmatch(r"[0-9.]+|.*:.*", host):    # a name, not an IP address: its first part
+            host = host.split(".")[0]
+        return {"url": url, "name": host, "named": False}
+
+    def is_me(self, p):
+        return (urlsplit(p["url"]).hostname or "").split(".")[0].lower() in self.me
+
+    def _reread(self):
+        if not self.path:
+            return
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            if self.seen is not None:
+                log(f"{self.path} is gone; comparison sites are now the --peer ones only")
+            self.seen, self.file = None, []
+            return
+        key = (st.st_mtime, st.st_size)
+        if key == self.seen:
+            return
+        self.seen = key
+        found = []
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                for n, line in enumerate(f, 1):
+                    p = self.parse(line, f"{self.path} line {n}")
+                    if not p or self.is_me(p):
+                        continue
+                    q = next((x for x in found if x["url"] == p["url"]), None)
+                    if q is None:
+                        found.append(p)
+                    elif p["named"] and not q["named"]:     # listed twice: keep the name
+                        q.update(name=p["name"], named=True)
+        except OSError as e:
+            log(f"cannot read {self.path}: {e}")
+            return
+        self.file = found
+        log(f"comparison sites from {self.path}: " + (", ".join(p["name"] for p in found) or "none"))
+
+    def list(self):
+        """[{"url", "name"}], --peer ones first. A site in both keeps the name the file gives it;
+        two sites that would show the same name get their port added."""
+        with self.lock:
+            self._reread()
+            by_url = OrderedDict()
+            for p in self.cli + self.file:
+                q = by_url.get(p["url"])
+                if q is None:
+                    by_url[p["url"]] = dict(p)
+                elif p["named"] and not q["named"]:
+                    q.update(name=p["name"], named=True)
+            out = list(by_url.values())
+            names = Counter(p["name"] for p in out)
+            for p in out:
+                port = urlsplit(p["url"]).port
+                if names[p["name"]] > 1 and not p["named"] and port:
+                    p["name"] = f"{p['name']}:{port}"
+            return [{"url": p["url"], "name": p["name"]} for p in out]
 
 
 class Collector:
@@ -1445,9 +1611,10 @@ class Collector:
         self.period = period
         self.day_len = day_len
         self.keep = {"hourly": keep_hourly, "daily": keep_daily}   # days; 0 = keep everything
-        self.peer = peer.rstrip("/") if peer else None
+        self.peers = peer if isinstance(peer, Peers) else Peers([peer] if peer else [], path=None, site=site)
         self.up = {s: False for s in band.sources}
         self.down_since = {}                    # input -> when it dropped, while it is down
+        self.down_name = {}                     # input -> the decoder's name when it dropped
         self.out = set(band.sources)            # inputs down for longer than BLIP (or not yet connected)
         self.faup_cmd = None
         self.faup_proc = None
@@ -1647,6 +1814,7 @@ class Collector:
             if not state:
                 if was_up and source not in self.down_since:
                     self.down_since[source] = now
+                    self.down_name[source] = source_name()
             else:
                 since = self.down_since.pop(source, None)
                 if since is not None and source not in self.out:
@@ -1655,7 +1823,8 @@ class Collector:
                 self.out.discard(source)
         if blip and not self.stopping:
             since, secs = blip
-            self.event(self.band.blip_text[source].format(s=max(1, round(secs))), quiet_for=300,
+            dec = self.down_name.pop(source, None) or source_name()     # the one that dropped
+            self.event(self.band.blip_text[source].format(s=max(1, round(secs)), dec=dec), quiet_for=300,
                        when=since, kind="routine", key="blip " + source)
 
     def _confirm_outages(self, now):            # caller holds the lock
@@ -1846,7 +2015,7 @@ class Collector:
             self._flush_closing(now)
         for source, since in lost:
             if not self.stopping:
-                self.event(self.band.lost_text[source], when=since)
+                self.event(self.band.lost_text[source].format(dec=self.down_name.get(source) or source_name()), when=since)
         self._feed_rf()
 
     def _feed_rf(self):
@@ -1958,6 +2127,13 @@ class Collector:
             r["partial"] = bool(r["partial"])
         return rows
 
+    def _peers_fields(self):
+        if self.band.key != "1090":
+            return {"peer": None, "peers": [], "peers_file": None}
+        peers = self.peers.list()
+        return {"peer": peers[0]["url"] if peers else None, "peers": peers,
+                "peers_file": self.peers.path}      # for the page's hint on where to add sites
+
     def snapshot(self, with_notes=True):
         with self.lock:
             self._roll(time.time())
@@ -1983,7 +2159,8 @@ class Collector:
             "version": VERSION,
             "period": self.period,
             "day_len": self.day_len,
-            "peer": self.peer,
+            # comparison sites for the page's menu; "peer" is the default, as before 1.0.37
+            **self._peers_fields(),
             "status": dict(up, faup_found=found),
             # 978 only shows on the page once there is a receiver or some history
             "active": self.band.key == "1090" or any(up.values()) or has_data or bool(hourly),
@@ -1992,6 +2169,8 @@ class Collector:
             "today_partial": day_partial,           # today's totals miss part of the day
             "today_df_partial": bool(getattr(self.day, "df_partial", False)),
             "decoder": getattr(getattr(self, "decoder_watch", None), "seen", None),
+            # the program whose Beast output is read (readsb, dump1090-fa), for the page's labels
+            "source_name": source_name() if self.band.key == "1090" else None,
             "decoder_settings": getattr(getattr(self, "decoder_watch", None), "settings", None),
             "vs_yesterday": compare,
             "hourly": hourly,
@@ -2304,10 +2483,10 @@ def readsb_worker(col, host, port, stop):
         try:
             sock = socket.create_connection((host, port), timeout=5)
         except OSError as e:
-            log(f"cannot connect to readsb at {host}:{port} ({e}); retrying in 10 s")
+            log(f"cannot connect to {source_name()} at {host}:{port} ({e}); retrying in 10 s")
             stop.wait(10)
             continue
-        log(f"connected to readsb Beast output at {host}:{port}")
+        log(f"connected to {source_name()} Beast output at {host}:{port}")
         sock.settimeout(2.0)
         col.set_up("readsb", True)
         reader = BeastReader()
@@ -2319,7 +2498,7 @@ def readsb_worker(col, host, port, stop):
                 except socket.timeout:
                     continue
                 if not data:
-                    log("readsb closed the connection")
+                    log(f"{source_name()} closed the connection")
                     break
                 now = time.time()
                 items, unverified, frames, dfn, dfu = [], 0, 0, {}, {}
@@ -2341,7 +2520,7 @@ def readsb_worker(col, host, port, stop):
                     col.add_rs(now, items, unverified, frames, dfn, dfu)
                 decoder.expire(now)
         except OSError as e:
-            log(f"readsb connection error: {e}")
+            log(f"{source_name()} connection error: {e}")
         finally:
             sock.close()
             col.set_up("readsb", False)
@@ -2515,7 +2694,7 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>readsb → FlightAware</title>
+<title>fa-funnel</title>
 <style>
 :root{color-scheme:light;--stripe:#f3f3f3;--surface:#ffffff;--page:#f9f9f9;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;--border:rgba(11,11,11,.10);
 --s1:#257de0;--s2:#f47230;--s3:#00b894;--site:#6a4ce2;--peer:#f2a600;--mlat:#ee7fac;--good:#0aac23;--bad:#dc3c3d;
@@ -2530,6 +2709,10 @@ main{max-width:1200px;margin:0 auto;padding:24px}
 code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--grid);padding:1px 5px;border-radius:4px}
 a{color:inherit}
 .head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
+.peerpick{display:inline-flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;color:var(--ink2)}
+.band:not([hidden])+.peerpick{margin-left:10px}
+.peerhint code{font-size:11px}
+.peerpick select{font:inherit;font-size:13px;color:var(--ink);background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:3px 6px}
 h1{font-size:22px;font-weight:600;margin:0 0 4px}
 h2{font-size:17px;font-weight:600;margin:32px 0 4px}
 h3{font-size:14px;font-weight:600;margin:0}
@@ -2654,8 +2837,9 @@ tr.fresh td{animation:fresh 3s ease-out}
 <body>
 <main>
 <header class="head">
-<div><h1 id="title">readsb → FlightAware</h1><p class="sub" id="sub">Loading…</p>
-<div class="seg band" id="band" role="group" aria-label="Frequency band" hidden><button type="button" data-b="1090">1090 MHz</button><button type="button" data-b="978">978 MHz UAT</button></div></div>
+<div><h1 id="title">fa-funnel</h1><p class="sub" id="sub">Loading…</p>
+<div class="seg band" id="band" role="group" aria-label="Frequency band" hidden><button type="button" data-b="1090">1090 MHz</button><button type="button" data-b="978">978 MHz UAT</button></div>
+<span class="peerpick" id="peerpick" hidden><label id="peerpick-label">Compare with <select id="peer-select"></select></label><span class="peerhint" id="peer-hint"></span></span></div>
 <div class="chips" id="chips" aria-live="polite"></div>
 </header>
 <p class="note2 decset" id="decset" hidden></p>
@@ -3003,31 +3187,37 @@ function trackRow(el,t,dec){
 }
 function perThousand(t){return t.rs_positions>0?NF.format(Math.round(1000*t.fa_reports/t.rs_positions))+" reports for every 1,000 position messages; FlightAware's stats count these reports as positions reported":"no position messages yet";}
 const FA="to FlightAware";
-const CFG={
- "1090":{
-  title:"readsb → FlightAware",dec:"readsb",src:"readsb",faup:"faup1090",csv:"",
+let DEC="readsb";   // the program whose Beast output fa-funnel reads, from data.json and live.json
+// Both sites' decoder for comparison charts: its name when both run the same one, else "decoder".
+// A comparison site before 1.0.37 doesn't say; it read readsb.
+function bothDec(){const p=PEER?(PEER.source_name||"readsb"):DEC;return p===DEC?DEC:"decoder";}
+function setDec(n){if(n&&n!==DEC){DEC=n;CFG["1090"]=make1090();CHIPKEY="";}}
+// The 1090 view names the decoder fa-funnel reads (readsb or dump1090-fa), so it is built
+// again when that name arrives from the server; see setDec().
+const make1090=()=>({
+  title:DEC+" → FlightAware",dec:DEC,src:"readsb",faup:"faup1090",csv:"",
   live:[
-    {k:"msgs",label:"Messages per second",note:"every Mode S message readsb forwards",color:"--s1",fmt:rate},
+    {k:"msgs",label:"Messages per second",note:"every Mode S message "+DEC+" forwards",color:"--s1",fmt:rate},
     {k:"pos",label:"Position messages per second",note:"ADS-B positions decoded",color:"--s1",fmt:rate},
     {k:"reports",label:"Reports to FlightAware per minute",note:"PiAware's summary reports",color:"--s2",fmt:v=>NF.format(Math.round(v))},
     {k:"unv",label:"Unverified replies per second",note:"likely noise, not aircraft",color:"--ink2",fmt:rate}],
   feedKind:f=>f.adsb?"ADS-B":"Mode S",
   funnel(el,t){
-    trackRow(el,t,"readsb");
-    track(el,"Aircraft",[["Aircraft heard by readsb",t.rs_aircraft,"--s1"],["Aircraft reported to FlightAware",t.fa_aircraft,"--s2"]],pct(t.fa_aircraft,t.rs_aircraft)+" of heard aircraft reported");
-    track(el,"Messages",[["Position messages decoded by readsb",t.rs_positions,"--s1"],["Reports sent to FlightAware",t.fa_reports,"--s2"]],perThousand(t));
+    trackRow(el,t,DEC);
+    track(el,"Aircraft",[["Aircraft heard by "+DEC,t.rs_aircraft,"--s1"],["Aircraft reported to FlightAware",t.fa_aircraft,"--s2"]],pct(t.fa_aircraft,t.rs_aircraft)+" of heard aircraft reported");
+    track(el,"Messages",[["Position messages decoded by "+DEC,t.rs_positions,"--s1"],["Reports sent to FlightAware",t.fa_reports,"--s2"]],perThousand(t));
     h("div","funnote","Not counted as aircraft: "+nf(t.rs_ap_unverified)+" unverified replies, almost always noise.",el);},
   tiles:[
     {label:"Track minutes passed",color:"--s3",v:tmPassed,fmt:v=>v==null?"–":v.toFixed(1)+"%",pts:true,n:r=>r.rs_track_min,note:t=>nf(t.track_min_matched||0)+" of "+nf(t.rs_track_min||0)+" aircraft-minutes reached FlightAware"},
-    {label:"Aircraft heard (readsb)",color:"--s1",v:r=>r.rs_aircraft,fmt:nf,note:t=>nf(t.rs_adsb)+" ADS-B · "+nf(t.rs_modes)+" Mode S only"},
+    {label:"Aircraft heard ("+DEC+")",color:"--s1",v:r=>r.rs_aircraft,fmt:nf,note:t=>nf(t.rs_adsb)+" ADS-B · "+nf(t.rs_modes)+" Mode S only"},
     {label:"Aircraft to FlightAware",color:"--s2",v:r=>r.fa_aircraft,fmt:nf,note:t=>nf(faAdsb(t))+" ADS-B · "+nf(faOther(t))+" no position"},
     {label:"Aircraft passed",color:"--s3",v:passed,fmt:v=>v==null?"–":v.toFixed(1)+"%",pts:true,n:r=>r.rs_aircraft,note:()=>"reported ÷ heard; falls when the decoder adds noise"},
     {label:"Reports to FlightAware",color:"--s2",v:r=>r.fa_reports,fmt:nf,note:t=>nf(t.fa_reports_pos)+" with a position · "+nf(faNoPos(t))+" without"},
-    {label:"Unverified replies (readsb)",color:"--ink2",v:r=>r.rs_ap_unverified,fmt:nf,note:()=>"messages not tied to a confirmed aircraft"}],
+    {label:"Unverified replies ("+DEC+")",color:"--ink2",v:r=>r.rs_ap_unverified,fmt:nf,note:()=>"messages not tied to a confirmed aircraft"}],
   cols:[
-    ["Aircraft · readsb","t-rs",r=>nf(r.rs_aircraft)],["Aircraft · to FA","t-fa",r=>nf(r.fa_aircraft)],["Passed","t-ratio",r=>pct(r.fa_aircraft,r.rs_aircraft)],["Track passed","t-ratio",r=>pct(r.track_min_matched,r.rs_track_min)],
-    ["ADS-B · readsb","t-rs",r=>nf(r.rs_adsb)],["ADS-B · to FA","t-fa",r=>nf(faAdsb(r))],["Mode S only · readsb","t-rs",r=>nf(r.rs_modes)],
-    ["No position · to FA","t-fa",r=>nf(faOther(r))],["Position msgs · readsb","t-rs",r=>nf(r.rs_positions)],["Reports · to FA","t-fa",r=>nf(r.fa_reports)],
+    ["Aircraft · "+DEC,"t-rs",r=>nf(r.rs_aircraft)],["Aircraft · to FA","t-fa",r=>nf(r.fa_aircraft)],["Passed","t-ratio",r=>pct(r.fa_aircraft,r.rs_aircraft)],["Track passed","t-ratio",r=>pct(r.track_min_matched,r.rs_track_min)],
+    ["ADS-B · "+DEC,"t-rs",r=>nf(r.rs_adsb)],["ADS-B · to FA","t-fa",r=>nf(faAdsb(r))],["Mode S only · "+DEC,"t-rs",r=>nf(r.rs_modes)],
+    ["No position · to FA","t-fa",r=>nf(faOther(r))],["Position msgs · "+DEC,"t-rs",r=>nf(r.rs_positions)],["Reports · to FA","t-fa",r=>nf(r.fa_reports)],
     ["With position · to FA","t-fa",r=>nf(r.fa_reports_pos)],["Decoder","left",r=>r.decoder||"–","left nowrap"]],
   heats:[
     {k:"rs_aircraft",label:"Aircraft heard",v:r=>r.rs_aircraft,fmt:v=>nf(Math.round(v))+" aircraft heard"},
@@ -3037,13 +3227,13 @@ const CFG={
     {k:"unv",label:"Unverified replies",v:r=>r.rs_ap_unverified,fmt:v=>nf(Math.round(v))+" unverified replies"},
     {k:"mlat",label:"MLAT sync",v:r=>{const x=MLATBY.get(r.start_epoch);return x?x.avg:null;},fmt:v=>nf(Math.round(v))+" receivers in MLAT sync (hourly average)"}],
   charts:val=>[
-    ["c-aircraft",{title:"Aircraft per hour",desc:"Unique aircraft heard by readsb, and unique aircraft in the reports sent to FlightAware",fmt:nf,
-      series:[{name:"readsb",color:"--s1",values:val(r=>r.rs_aircraft)},{name:FA,color:"--s2",values:val(r=>r.fa_aircraft)}]}],
-    ["c-other",{title:"Mode S only and no-position aircraft per hour",desc:"readsb: aircraft heard without ADS-B · to FlightAware: aircraft reported without a position. FlightAware's stats page shows fewer as Other: it files some under MLAT or UAT and leaves some out",fmt:nf,
-      series:[{name:"readsb",color:"--s1",values:val(r=>r.rs_modes)},{name:FA,color:"--s2",values:val(faOther)}]}],
-    ["c-pos",{title:"Position messages decoded per hour (readsb)",desc:"ADS-B airborne and surface position messages",fmt:nf,series:[{name:"readsb",color:"--s1",values:val(r=>r.rs_positions)}]}],
+    ["c-aircraft",{title:"Aircraft per hour",desc:"Unique aircraft heard by "+DEC+", and unique aircraft in the reports sent to FlightAware",fmt:nf,
+      series:[{name:DEC,color:"--s1",values:val(r=>r.rs_aircraft)},{name:FA,color:"--s2",values:val(r=>r.fa_aircraft)}]}],
+    ["c-other",{title:"Mode S only and no-position aircraft per hour",desc:DEC+": aircraft heard without ADS-B · to FlightAware: aircraft reported without a position. FlightAware's stats page shows fewer as Other: it files some under MLAT or UAT and leaves some out",fmt:nf,
+      series:[{name:DEC,color:"--s1",values:val(r=>r.rs_modes)},{name:FA,color:"--s2",values:val(faOther)}]}],
+    ["c-pos",{title:"Position messages decoded per hour ("+DEC+")",desc:"ADS-B airborne and surface position messages",fmt:nf,series:[{name:DEC,color:"--s1",values:val(r=>r.rs_positions)}]}],
     ["c-reports",{title:"Reports sent to FlightAware per hour",desc:"PiAware's summary reports; FlightAware's stats count these as positions reported",fmt:nf,series:[{name:FA,color:"--s2",values:val(r=>r.fa_reports)}]}],
-    ["c-passed",{title:"Track minutes reaching FlightAware",desc:"Share of aircraft-minutes with a readsb position that also had a position sent to FlightAware",unit:"%",minTop:100,zoom:true,fmt:v=>v.toFixed(1)+"%",
+    ["c-passed",{title:"Track minutes reaching FlightAware",desc:"Share of aircraft-minutes with a "+DEC+" position that also had a position sent to FlightAware",unit:"%",minTop:100,zoom:true,fmt:v=>v.toFixed(1)+"%",
       series:[{name:"track passed",color:"--s3",values:val(tmPassed)}]}],
     ["c-yield",{title:"Aircraft passed to FlightAware",desc:"Aircraft reported ÷ aircraft heard, per hour; falls when the decoder adds noise",unit:"%",minTop:100,zoom:true,fmt:v=>v.toFixed(1)+"%",series:[{name:"passed",color:"--s3",values:val(passed)}]}],
     ["c-rf",(rr=>({title:"Noise level at the Airspy",desc:"Hourly average of the noise level the custom firmware measures at the ADC: the quietest 10% of the time, which leaves out aircraft, in dBFS. At the same gain, lower means less noise reaching the receiver; hover for the median and the busiest 1% of the hour (aircraft and any interference) and the DC offset",signed:true,fmt:v=>v.toFixed(1)+" dBFS",
@@ -3064,7 +3254,7 @@ const CFG={
     ["Position reports",r=>r.fa_reports_pos],
     ["Reports without a position",faNoPos],
     ["All reports",r=>r.fa_reports],
-    ["readsb"],
+    [DEC],
     ["Verified messages",r=>vmsg(r)],
     ...[17,11,0,4,16,5,20,21].map(d=>["Verified DF"+d,r=>vmsg(r,d)]),
     ["ADS-B aircraft heard",r=>r.rs_adsb],
@@ -3083,10 +3273,10 @@ const CFG={
     ["c-p2",{title:"Track minutes sent to FlightAware",desc:"Aircraft-minutes per hour with a position each site sent to FlightAware",fmt:nf,diff:"pct",series:pair(r=>r.rs_track_min>0?r.track_min_matched:null)}],
     ["c-p3",{title:"Position reports sent to FlightAware",desc:"Reports per hour that carried a position; FlightAware's ADS-B positions run about 1% lower",fmt:nf,diff:"pct",series:pair(r=>r.fa_reports_pos)}],
     ["c-p7",{title:"Reports without a position sent to FlightAware",desc:"Reports per hour without a position (altitude, identity, speed and the like); FlightAware's Other positions run a few percent higher",fmt:nf,diff:"pct",series:pair(faNoPos)}],
-    ["c-p5",{title:"ADS-B aircraft heard (readsb)",desc:"Unique ADS-B addresses per hour; compare with Aircraft reported above",fmt:nf,diff:"abs",series:pair(r=>r.rs_adsb)}],
-    ["c-p8",{title:"Mode S only aircraft heard (readsb)",desc:"Unique aircraft per hour heard without ADS-B: radar replies and all-call replies only",fmt:nf,diff:"abs",series:pair(r=>r.rs_modes)}],
+    ["c-p5",{title:"ADS-B aircraft heard ("+bothDec()+")",desc:"Unique ADS-B addresses per hour; compare with Aircraft reported above",fmt:nf,diff:"abs",series:pair(r=>r.rs_adsb)}],
+    ["c-p8",{title:"Mode S only aircraft heard ("+bothDec()+")",desc:"Unique aircraft per hour heard without ADS-B: radar replies and all-call replies only",fmt:nf,diff:"abs",series:pair(r=>r.rs_modes)}],
     ["c-p9",{title:"Aircraft reported without a position",desc:"Aircraft per hour reported without a position; FlightAware's Other is lower: it files some under MLAT or UAT and leaves some out",fmt:nf,diff:"abs",series:pair(faOther)}],
-    ["c-p4",{title:"Position messages decoded (readsb)",desc:"ADS-B position messages per hour; the cleanest measure of what each decoder gets from the same antenna",fmt:nf,diff:"pct",series:pair(r=>r.rs_positions)}],
+    ["c-p4",{title:"Position messages decoded ("+bothDec()+")",desc:"ADS-B position messages per hour; the cleanest measure of what each decoder gets from the same antenna",fmt:nf,diff:"pct",series:pair(r=>r.rs_positions)}],
     ["c-p6",{title:"Unverified replies",desc:"Messages not tied to a confirmed aircraft, per hour",fmt:nf,diff:"pct",series:pair(r=>r.rs_ap_unverified)}],
     ["c-p10",{title:"Noise level at the Airspy",desc:"Hourly average of each site's noise level (the quietest 10% of the time) from the custom firmware's meter, in dBFS; at the same gain, lower means less noise reaching the ADC",signed:true,fmt:v=>v.toFixed(1)+" dBFS",diff:"db",
       empty:"No hours with RF levels from both sites in this range yet.",series:pair(r=>r.rf_floor_dbfs)}],
@@ -3094,7 +3284,9 @@ const CFG={
       empty:"No hours with RF levels from both sites in this range yet.",series:pair(r=>r.rf_top_dbfs!=null&&r.rf_floor_dbfs!=null?r.rf_top_dbfs-r.rf_floor_dbfs:null)}],
     ["c-p12",{title:"Noise above the Airspy's own",desc:"How far each site's noise level sits above its own Airspy's noise, from each site's 50-ohm terminator reference (sudo fa-funnel --rf-reference measure)",fmt:v=>v.toFixed(1)+" dB",diff:"db",
       empty:"No hours with a receiver reference on both sites in this range yet.",series:pair(r=>r.rf_ref_dbfs!=null&&r.rf_floor_dbfs!=null?r.rf_floor_dbfs-r.rf_ref_dbfs:null)}]],
- },
+});
+const CFG={
+ "1090":make1090(),
  "978":{
   title:"dump978 → FlightAware",dec:"dump978",src:"dump978",faup:"faup978",csv:"uat_",
   live:[
@@ -3163,7 +3355,7 @@ let DSKEY="";
 function decSettings(){
   const el=$("decset");
   const own=BAND==="1090"?((LIVE&&LIVE.decoder&&LIVE.decoder.settings)||(DATA&&DATA.decoder_settings)||null):null;
-  const peer=BAND==="1090"&&DATA&&DATA.peer&&PEER&&!PEERERR?(PEER.decoder_settings||null):null;
+  const peer=BAND==="1090"&&peerUrl()&&PEER&&!PEERERR?(PEER.decoder_settings||null):null;
   const key=JSON.stringify([BAND,own,peer,DATA&&DATA.site,PEER&&PEER.site]);
   if(key===DSKEY)return;DSKEY=key;el.textContent="";
   if(!(own&&own.length)&&!(peer&&peer.length)){el.hidden=true;return;}
@@ -3200,11 +3392,11 @@ function chips(){
   const ab=BAND==="1090"&&LIVE&&LIVE.airspy?LIVE.airspy:null,stale=ab&&ab.age>180;
   const dec=BAND==="1090"&&LIVE&&LIVE.decoder?LIVE.decoder:null,pdec=BAND==="1090"&&PEER?PEER.decoder:null;
   const hc=BAND==="1090"?healthChip(LIVE&&LIVE.health):null;
-  const key=JSON.stringify([BAND,st[cfg.src],st.faup,DATA&&DATA.peer,PEER&&PEER.site,!!PEERERR,mlast&&mlast.peers,ml&&ml.error,ab&&ab.lost_buffers,stale,dec,pdec,hc]);
+  const key=JSON.stringify([BAND,st[cfg.src],st.faup,peerUrl(),PEER&&PEER.site,!!PEERERR,mlast&&mlast.peers,ml&&ml.error,ab&&ab.lost_buffers,stale,dec,pdec,hc]);
   if(key===CHIPKEY)return;CHIPKEY=key;el.textContent="";
   const chip=(ok,text,tip)=>{const c=h("span","chip "+(ok?"ok":"down"),null,el);h("span","ic",ok?"✓":"✕",c);c.appendChild(document.createTextNode(text));if(tip)c.title=tip;return c;};
-  // which demodulator feeds readsb: airspy_adsb or stream1090 (nothing shown for others)
-  if(dec&&dec.name)chip(true,"Decoder: "+dec.name,"The program feeding readsb, as seen by fa-funnel. It records a switch as an event once the new decoder has run for a minute.");
+  // which demodulator feeds readsb or dump1090-fa: airspy_adsb or stream1090 (nothing shown for others)
+  if(dec&&dec.name)chip(true,"Decoder: "+dec.name,"The program feeding "+DEC+", as seen by fa-funnel. It records a switch as an event once the new decoder has run for a minute.");
   else if(dec&&dec.ever)chip(false,"Decoder: none running");
   chip(!!st[cfg.src],cfg.dec+(st[cfg.src]?" connected":" not connected"));
   chip(!!st.faup,cfg.faup+(st.faup?" copy running":" copy not running"));
@@ -3213,7 +3405,7 @@ function chips(){
   if(ab)chip(!stale&&ab.lost_buffers===0,stale?"airspy_adsb stats not updating":"Airspy lost buffers: "+nf(ab.lost_buffers),
     "From airspy_adsb's stats file, updated about once a minute. Lost buffers mean the USB link or the CPU fell behind the Airspy, and samples were dropped.");
   if(hc)chip(hc[0],hc[1],"From the Airspy's own firmware counters (custom Airspy R2 firmware, read by airspy_stats). Lost or corrupted blocks are samples that never reached the decoder intact; see Airspy health below.");
-  if(DATA&&DATA.peer){if(PEER&&!PEERERR)chip(true,PEER.site+" reachable"+(pdec?" · decoder "+pdec:"")+(PEER.version===DATA.version?"":PEER.version?" · runs fa-funnel "+PEER.version:" · runs an older fa-funnel"));else if(PEERERR)chip(false,"comparison site unreachable");}
+  if(peerUrl()){if(PEER&&!PEERERR)chip(true,PEER.site+" reachable"+(pdec?" · decoder "+pdec:"")+(PEER.version===DATA.version?"":PEER.version?" · runs fa-funnel "+PEER.version:" · runs an older fa-funnel"));else if(PEERERR)chip(false,"comparison site unreachable");}
 }
 
 /* ---------- right now ---------- */
@@ -3677,7 +3869,7 @@ function dfv(r,d,unv){
 function faAdsb(r){return r.fa_aircraft_pos!=null?r.fa_aircraft_pos:r.fa_adsb;}
 function faOther(r){return r.fa_aircraft_pos!=null?r.fa_aircraft-r.fa_aircraft_pos:r.fa_other;}
 function faNoPos(r){return r.fa_reports==null||r.fa_reports_pos==null?null:r.fa_reports-r.fa_reports_pos;}
-// verified: messages readsb tied to a confirmed aircraft (all minus unverified); null before 1.0.3
+// verified: messages the decoder tied to a confirmed aircraft (all minus unverified); null before 1.0.3
 function vmsg(r,d){if(d==null)d="all";const a=dfv(r,d,false),u=dfv(r,d,true);return a==null||u==null?null:a-u;}
 function dfInfo(){return DFS.find(d=>d[0]===DFSEL)||DFS[0];}
 function dfPicker(card){
@@ -3709,14 +3901,14 @@ function renderDf(){
   if(BAND!=="1090"||!LASTBASE){c1.hidden=true;c2.hidden=true;return;}
   const {xs,rows,base}=LASTBASE,d=dfInfo(),name=d[0]==="all"?"All messages":d[1]+" messages";
   c1.hidden=false;
-  lineChart(c1,Object.assign({},base,{title:name+" per hour",desc:(d[0]==="all"?"Every Mode S message readsb passed on":d[1]+": "+d[2])+", and how many were not tied to a confirmed aircraft",fmt:nf,controls:dfPicker,
+  lineChart(c1,Object.assign({},base,{title:name+" per hour",desc:(d[0]==="all"?"Every Mode S message "+DEC+" passed on":d[1]+": "+d[2])+", and how many were not tied to a confirmed aircraft",fmt:nf,controls:dfPicker,
     empty:"No complete hours with counts by type yet. They start with fa-funnel 1.0.3, after the next full UTC hour.",
     series:[{name:"all",color:"--s1",values:rows.map(r=>dfv(r,d[0],false))},{name:"unverified",color:"--ink2",values:rows.map(r=>dfv(r,d[0],true))}]}));
   const p=PD();
-  if(!DATA.peer||!p){c2.hidden=true;return;}
+  if(!peerUrl()||!p){c2.hidden=true;return;}
   c2.hidden=false;
   const pby=new Map(p.hourly.map(r=>[r.start_epoch,r])),prow=xs.map(x=>{const r=pby.get(x);return r&&!r.partial?r:null;}),A=D().site,B=p.site;
-  lineChart(c2,Object.assign({},base,{title:"Verified "+(d[0]==="all"?"messages":d[1]+" messages")+" per hour, both sites",desc:(d[0]==="all"?"Mode S messages":d[1]+": "+d[2]+", messages")+" each site's readsb tied to a confirmed aircraft; unverified noise left out",fmt:nf,controls:dfPicker,
+  lineChart(c2,Object.assign({},base,{title:"Verified "+(d[0]==="all"?"messages":d[1]+" messages")+" per hour, both sites",desc:(d[0]==="all"?"Mode S messages":d[1]+": "+d[2]+", messages")+" each site's "+bothDec()+" tied to a confirmed aircraft; unverified noise left out",fmt:nf,controls:dfPicker,
     empty:"No complete hours with counts by type on both sites yet (both need fa-funnel 1.0.3).",diff:{mode:"pct",label:A+" vs "+B},
     series:[{name:A,color:"--site",values:rows.map(r=>vmsg(r,d[0]))},{name:B,color:"--peer",values:prow.map(r=>vmsg(r,d[0]))}]}));
 }
@@ -3903,24 +4095,24 @@ function renderMlat(xs,rows,base){
   const pts=[];
   xs.forEach((x,i)=>{const r=rows[i],q=own[i];if(r&&q)pts.push({x:r.rs_aircraft,y:q.avg,label:hourRange(x,P)});});
   const r=pearson(pts),hg=hinge(pts);
-  let desc="Each dot is one complete hour: aircraft heard by readsb against the average number of receivers in sync.",fitLine=null;
+  let desc="Each dot is one complete hour: aircraft heard by "+DEC+" against the average number of receivers in sync.",fitLine=null;
   if(hg){const lvl=hg.a+hg.b*hg.k,xmin=Math.min(...pts.map(p=>p.x)),xmax=Math.max(...pts.map(p=>p.x));
     desc+=" Over these "+pts.length+" hours, sync rises with traffic up to about "+nf(roundTo(hg.k,hg.k>=200?50:10))+" aircraft an hour, then levels off near "+nf(roundTo(lvl,10))+" receivers (dashed line), however busy it gets.";
     fitLine=[[xmin,hg.a+hg.b*xmin],[hg.k,lvl],[xmax,lvl]];}
   else if(r!=null)desc+=" Over these "+pts.length+" hours, "+(r>0.3?"sync rises with traffic":r<-0.3?"sync falls as traffic rises":"sync doesn't follow traffic")+" (r = "+r.toFixed(2)+").";
-  scatterChart($("c-mlat-scatter"),{title:"MLAT sync against traffic",desc:desc,points:pts,fit:fitLine,when:rangeLabel()+" · one dot per complete UTC hour · "+spanText(xs,base.period),color:"--mlat",xlab:"Aircraft heard by readsb in the hour",
+  scatterChart($("c-mlat-scatter"),{title:"MLAT sync against traffic",desc:desc,points:pts,fit:fitLine,when:rangeLabel()+" · one dot per complete UTC hour · "+spanText(xs,base.period),color:"--mlat",xlab:"Aircraft heard by "+DEC+" in the hour",
     fmtX:v=>nf(v)+" aircraft heard",fmtY:v=>nf(Math.round(v))+" receivers in sync (average)",empty:"Needs at least three complete hours with both readings."});
 }
 function renderPeerCharts(xs,rows,base){
   const sec=$("peer-section");
-  if(!DATA.peer){sec.hidden=true;return;}
+  if(!peerUrl()){sec.hidden=true;return;}
   sec.hidden=false;
   const p=PD(),ids=["c-p1","c-p2","c-p3","c-p4","c-p5","c-p6","c-p7","c-p8","c-p9","c-p10","c-p11","c-p12"];
   const used=new Set(CFG[BAND].peerCharts(()=>[]).map(c=>c[0]));     // 978 has fewer charts
   for(const id of ids)$(id).hidden=!used.has(id);
   if(!p){$("peer-title").textContent="Comparison site";
-    $("peer-note").textContent=PEERERR?"Could not load "+DATA.peer+"/data.json ("+PEERERR+"). Check that fa-funnel runs there and is reachable from this browser."
-      :PEER?PEER.site+" has no 978 MHz data to compare.":"Loading "+DATA.peer+"…";
+    $("peer-note").textContent=PEERERR?"Could not load "+peerUrl()+"/data.json ("+PEERERR+"). Check that fa-funnel runs there and is reachable from this browser"+(DATA.peers_file?", or correct the address in "+DATA.peers_file+".":".")
+      :PEER?PEER.site+" has no 978 MHz data to compare.":"Loading "+peerUrl()+"…";
     for(const id of ids)$(id).textContent="";return;}
   const A=D().site,B=p.site;
   $("peer-title").textContent=A+" compared with "+B+(BAND==="978"?" (978 MHz)":"");
@@ -3950,16 +4142,66 @@ for(const b of document.querySelectorAll("#band button")){
     if(BAND==="978")loadStations();
   });
 }
+/* ---------- which comparison site: the "Compare with" menu ---------- */
+// The sites come from the server (--peer and /etc/fa-funnel/peers). The pick is kept in this
+// browser and in the address (?peer=name), so a link opens on the same comparison.
+let PEERSEL=null;
+try{PEERSEL=new URLSearchParams(location.search).get("peer")||localStorage.getItem("fa-funnel-peer");}catch(e){}
+function peerList(){return (DATA&&DATA.peers)||(DATA&&DATA.peer?[{url:DATA.peer,name:DATA.peer}]:[]);}
+function peerPick(){
+  const ps=peerList();
+  if(PEERSEL==="none")return null;
+  return ps.find(p=>p.url===PEERSEL||p.name===PEERSEL)||ps[0]||null;
+}
+function peerUrl(){const p=peerPick();return p?p.url:null;}
+function peerFileHint(){
+  const f=DATA&&DATA.peers_file;
+  return f?"Sites to compare with are listed in "+f+" on "+(DATA.site||"this computer")+": one per line, the page address and an optional name, such as http://otherbox:8091 otherbox. fa-funnel reads the file again when it changes; no restart is needed.":"";
+}
+function renderPeerPick(){
+  const ps=peerList(),wrap=$("peerpick"),sel=$("peer-select"),hint=$("peer-hint"),f=DATA&&DATA.peers_file;
+  // no site yet: just say where to list one; no file either (--peers-file none): nothing
+  wrap.hidden=!ps.length&&!f;
+  $("peerpick-label").hidden=!ps.length;
+  hint.textContent="";
+  if(f){
+    if(!ps.length)hint.append("Compare with another fa-funnel site: list it in ");
+    else hint.append("edit the list in ");
+    const c=document.createElement("code");c.textContent=f;hint.append(c);
+  }
+  wrap.title=peerFileHint();
+  if(!ps.length)return;
+  const cur=peerPick(),want=JSON.stringify([ps,cur&&cur.url]);
+  if(sel.dataset.k===want)return;
+  sel.dataset.k=want;
+  sel.textContent="";
+  for(const p of ps){const o=document.createElement("option");o.value=p.url;o.textContent=p.name;sel.appendChild(o);}
+  const o=document.createElement("option");o.value="none";o.textContent="no other site";sel.appendChild(o);
+  sel.value=cur?cur.url:"none";
+}
+$("peer-select").addEventListener("change",e=>{
+  const v=e.target.value,p=peerList().find(x=>x.url===v);
+  PEERSEL=v;PEER=null;PEERERR=null;CHIPKEY="";
+  try{localStorage.setItem("fa-funnel-peer",v);}catch(err){}
+  try{const q=new URLSearchParams(location.search);
+    if(v==="none")q.set("peer","none");else if(p)q.set("peer",p.name);
+    history.replaceState(null,"",location.pathname+"?"+q.toString()+location.hash);}catch(err){}
+  loadData();
+});
 async function getJSON(url){const r=await fetch(url,{cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json();}
 async function loadData(){
   try{DATA=await getJSON("data.json");}
   catch(e){$("status").textContent="Update failed ("+e.message+"); showing the last data received.";return;}
-  if(DATA.peer){try{PEER=await getJSON(DATA.peer+"/data.json");PEERERR=null;}catch(e){PEERERR=e.message||"network error";}}
+  setDec(DATA.source_name);
+  renderPeerPick();
+  const pu=peerUrl();
+  if(pu){try{const got=await getJSON(pu+"/data.json");if(pu===peerUrl()){PEER=got;PEERERR=null;}}
+    catch(e){if(pu===peerUrl())PEERERR=e.message||"network error";}}
   else{PEER=null;PEERERR=null;}
   render();renderStations();
 }
 async function loadStations(){if(BAND!=="978")return;try{STATIONS=await getJSON("stations.json");}catch(e){}renderStations();}
-async function loadLive(){try{LIVE=await getJSON("live.json");renderLive();chips();decSettings();}catch(e){}loadStations();}
+async function loadLive(){try{LIVE=await getJSON("live.json");setDec(LIVE.source_name);renderLive();chips();decSettings();}catch(e){}loadStations();}
 let rt=null;window.addEventListener("resize",()=>{clearTimeout(rt);rt=setTimeout(()=>{render();renderLive();},200);});
 loadData().then(loadLive);setInterval(loadData,60000);setInterval(loadLive,10000);
 </script>
@@ -4144,9 +4386,10 @@ def running_names(proc="/proc"):
 
 
 class DecoderWatch:
-    """Notices which demodulator feeds readsb, airspy_adsb or stream1090, and records an
-    event when that changes for longer than a minute, so a switch is marked on the charts
-    even without a note. A decoder that systemd restarts within the minute isn't a change."""
+    """Notices which demodulator feeds readsb or dump1090-fa, airspy_adsb or stream1090, and
+    records an event when that changes for longer than a minute, so a switch is marked on the
+    charts even without a note. A decoder that systemd restarts within the minute isn't a change.
+    From 1.0.37 it also keeps the name of the program serving the Beast output up to date."""
     KNOWN = ("airspy_adsb", "stream1090")       # stream1090_airspy and the like count as stream1090
 
     def __init__(self, col, proc="/proc"):
@@ -4161,8 +4404,9 @@ class DecoderWatch:
         self.saved = None                       # {decoder: {key: text}} as last recorded
         self.pend_set = {}                      # decoder -> (settings, since) while a change waits
 
-    def which(self):
-        names = running_names(self.proc)
+    def which(self, names=None):
+        if names is None:
+            names = running_names(self.proc)
         if names is None:
             return None
         return "+".join(k for k in self.KNOWN if any(n == k or n.startswith(k) for n in names))
@@ -4171,7 +4415,13 @@ class DecoderWatch:
         if now < self.next:
             return
         self.next = now + 10
-        name = self.which()
+        names = running_names(self.proc)
+        changed = update_source(names, self.proc)
+        if changed:
+            text = f"1090 MHz Beast source changed: {changed[0]} → {changed[1]}"
+            log(text)
+            self.col.event(text, quiet_for=0)
+        name = self.which(names)
         if name is None:
             return
         self.seen = name
@@ -4692,6 +4942,7 @@ def make_handler(col, state_dir, col978=None, mlog=None, airspy=None, health=Non
                 self._send(200, "application/json", json.dumps(snap).encode(), shared=True)
             elif path == "/live.json":
                 live = col.live_snapshot()
+                live["source_name"] = source_name()
                 if airspy:
                     live["airspy"] = airspy.read()
                 w = getattr(col, "decoder_watch", None)
@@ -4730,7 +4981,7 @@ def make_handler(col, state_dir, col978=None, mlog=None, airspy=None, health=Non
 # ---------------------------------------------------------------- --check
 
 def read_aircraft_json(path):
-    """readsb's aircraft.json: (time, {hex: messages}), or None if it can't be read."""
+    """The decoder's aircraft.json: (time, {hex: aircraft}), or None if it can't be read."""
     try:
         with open(path) as f:
             d = json.load(f)
@@ -4764,12 +5015,17 @@ def per_plane_rates(snaps):
                 e = acc.setdefault(hx, [0, 0.0, False])
                 e[0] += x["messages"] - y["messages"]
                 e[1] += span
-                e[2] = e[2] or str(x.get("type", "")).startswith(("adsb", "adsr"))
+                # dump1090-fa leaves "type" out for the commonest kind, adsb_icao (readsb always gives it)
+                e[2] = e[2] or str(x.get("type", "adsb_icao")).startswith(("adsb", "adsr"))
     return snaps[-1][0] - snaps[0][0], [(m / t, adsb) for m, t, adsb in acc.values() if t > 0]
 
 
-def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircraft.json"):
-    """Watch readsb and a faup1090 copy side by side for secs seconds and print a summary."""
+def run_check(host, port, faup_override, secs, aircraft_json=None):
+    """Watch the decoder (readsb or dump1090-fa) and a faup1090 copy side by side for secs
+    seconds and print a summary."""
+    dec = source_name()
+    if not aircraft_json:
+        aircraft_json = default_aircraft_json()
     from collections import Counter
     out = {}
     snap0 = read_aircraft_json(aircraft_json)
@@ -4891,7 +5147,7 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
         out["fa"] = (lines, addrtypes, sources, ac, samples, with_pos, pos_lines)
         out["fa_more"] = (n_rep, with_data, repeats)
 
-    print(f"fa-funnel {VERSION}: watching readsb ({host}:{port}) and a faup1090 copy for {secs} seconds...", flush=True)
+    print(f"fa-funnel {VERSION}: watching {dec} ({host}:{port}) and a faup1090 copy for {secs} seconds...", flush=True)
     threads = [threading.Thread(target=rs), threading.Thread(target=fa)]
     for t in threads:
         t.start()
@@ -4908,7 +5164,7 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
             share = f"  ({100 * v / total:.1f}%)" if total else ""
             print(f"    {k:<22}{v:>10,}{share}")
 
-    print("\nreadsb")
+    print(f"\n{dec}")
     if "rs_err" in out:
         print(f"  could not connect: {out['rs_err']}")
     elif "rs" in out:
@@ -4957,7 +5213,7 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
                 return (f"    {name:<14}{len(v):4d} aircraft   median {statistics.median(v):5.1f}   mean {statistics.mean(v):5.1f}"
                         f"   90th pct {v[min(len(v) - 1, int(0.9 * len(v)))]:5.1f}   max {v[-1]:5.1f}")
             n_snaps = sum(1 for x in snaps if x)
-            print(f"  messages per aircraft per second (readsb's {aircraft_json}, read {n_snaps} times over"
+            print(f"  messages per aircraft per second ({dec}'s {aircraft_json}, read {n_snaps} times over"
                   f" {pp[0]:.0f} s; each aircraft over the time it was current; verified only):")
             print(stats("all aircraft", [r for r, _ in pp[1]]))
             print(stats("ADS-B", [r for r, a in pp[1] if a]))
@@ -4991,7 +5247,7 @@ def run_check(host, port, faup_override, secs, aircraft_json="/run/readsb/aircra
             missing = {h: n for h, n in es_addr.items() if h not in ac}
             if missing:
                 single = sum(1 for n in missing.values() if n == 1)
-                print(f"  ADS-B addresses readsb heard that faup1090 never reported: {len(missing):,} "
+                print(f"  ADS-B addresses {dec} heard that faup1090 never reported: {len(missing):,} "
                       f"({single:,} heard only once, {len(missing) - single:,} more than once)")
                 repeat = sorted(((n, h) for h, n in missing.items() if n > 1), reverse=True)[:8]
                 if repeat:
@@ -5016,11 +5272,11 @@ def report_unreported(rs_ac, fa_ac, rules, zrules=None):
     """Sort the aircraft readsb counted by why faup1090 did or didn't report them, using the
     replay of faup1090's own rules (FaupRules)."""
     print()
-    print("Why aircraft weren't reported (faup1090's own rules replayed on readsb's messages)")
+    print(f"Why aircraft weren't reported (faup1090's own rules replayed on {source_name()}'s messages)")
     groups = [("ADS-B", [h for h in rs_ac if rs_ac[h]]), ("Mode S only", [h for h in rs_ac if not rs_ac[h]])]
     print(f"    {'':<34}{'ADS-B':>10}{'Mode S only':>14}")
     rows = [
-        ("aircraft readsb counted", lambda h: True),
+        (f"aircraft {source_name()} counted", lambda h: True),
         ("  reported by faup1090", lambda h: h in fa_ac),
         ("  not reported:", lambda h: h not in fa_ac),
         ("    never learned", lambda h: h not in fa_ac and h not in rules.learned),
@@ -5064,7 +5320,7 @@ def report_unreported(rs_ac, fa_ac, rules, zrules=None):
                 print(f"      {h}  " + ", ".join(parts or ["no messages faup1090 could use"]) + tail)
     extra = [h for h in fa_ac if h not in rs_ac]
     if extra:
-        print(f"    reported by faup1090 but not counted by readsb's side here: {len(extra):,}")
+        print(f"    reported by faup1090 but not counted by {source_name()}'s side here: {len(extra):,}")
 
 
 def report_agree(agree):
@@ -5115,7 +5371,7 @@ def report_agree(agree):
             print(f"  against the aircraft's ADS-B Mode A code (type code 28; {na:,} aircraft sent one): {txt}")
         else:
             print("  against the aircraft's ADS-B Mode A code: no aircraft heard sent one (type code 28, subtype 1)")
-    print("    counted = tied to a known aircraft, as in the readsb table above")
+    print(f"    counted = tied to a known aircraft, as in the {source_name()} table above")
     print("    within 200 ft allows for climbs and descents over the 5 s and for 100 ft Gillham steps")
     print("    bits differ = how many of the identity code's 13 bits don't match the reference")
 
@@ -5166,7 +5422,7 @@ def report_s1090(rs_ac, rules, tally):
         mid = sum(1 for g in gaps if g is not None and 2 < g <= 10)
         far = sum(1 for g in gaps if g is None or g > 10)
         no_code0 = sum(1 for a in never if rules.df11.get(a, [0])[0] == 0)
-        print(f"  Mode S only aircraft readsb counted: {len(modes):,}")
+        print(f"  Mode S only aircraft {source_name()} counted: {len(modes):,}")
         print(f"    trusted by these rules at some point: {len(trusted):,}")
         print(f"    never trusted: {len(never):,} (closest two DF11s within 2 s: {within:,}, 2-10 s apart: {mid:,},"
               f" more than 10 s: {far:,}; {no_code0:,} sent no code-0 DF11)")
@@ -5174,7 +5430,7 @@ def report_s1090(rs_ac, rules, tally):
               else "arrival times" if not rules.ts_used
               else "the receiver's timestamps, then arrival times (timestamps did not track the clock)")
     print(f"  timing from {timing}; address-table collisions: {rules.collisions:,}")
-    print("    counted = tied to a known aircraft, as in the readsb table above")
+    print(f"    counted = tied to a known aircraft, as in the {source_name()} table above")
     print("    would pass = what stream1090 passes on had it decoded exactly these messages; it says nothing about")
     print("      what stream1090 decodes, and on a receiver already running stream1090 it tells nothing")
     print("    not active = address unseen for 10 s or never in the table; not trusted = trust (30 s) lapsed or never earned")
@@ -5190,13 +5446,13 @@ def run_capture(host, port, secs, path):
     """Record readsb's Beast output to a file for secs seconds, starting on the next whole minute,
     so captures started on two receivers within the same minute cover the same time."""
     start = (int(time.time()) // 60 + 1) * 60
-    print(f"fa-funnel {VERSION}: recording readsb ({host}:{port}) to {path} for {secs} s, starting "
+    print(f"fa-funnel {VERSION}: recording {source_name()} ({host}:{port}) to {path} for {secs} s, starting "
           + time.strftime("%H:%M:%S UTC", time.gmtime(start)), flush=True)
     time.sleep(max(0.0, start - time.time()))
     try:
         sock = socket.create_connection((host, port), timeout=5)
     except OSError as e:
-        print(f"  can't connect to readsb: {e}")
+        print(f"  can't connect to {source_name()}: {e}")
         return 1
     sock.settimeout(1.0)
     total, end = 0, start + secs
@@ -5207,7 +5463,7 @@ def run_capture(host, port, secs, path):
             except socket.timeout:
                 continue
             if not data:
-                print("  readsb closed the connection early")
+                print(f"  {source_name()} closed the connection early")
                 break
             f.write(data)
             total += len(data)
@@ -5549,10 +5805,15 @@ def start_event(state_dir):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Compare what readsb (and dump978-fa, on 978 MHz) decodes with what PiAware reports to FlightAware.")
+    ap = argparse.ArgumentParser(description="Compare what readsb or dump1090-fa (and dump978-fa, on 978 MHz) decodes with what PiAware reports to FlightAware.")
     ap.add_argument("--version", action="version", version=f"fa-funnel {VERSION}")
-    ap.add_argument("--readsb-host", default="127.0.0.1", help="readsb host (default 127.0.0.1)")
-    ap.add_argument("--readsb-port", type=int, default=30005, help="readsb Beast output port (default 30005)")
+    ap.add_argument("--decoder-host", "--readsb-host", dest="readsb_host", default="127.0.0.1", metavar="HOST",
+                    help="host of the decoder, readsb or dump1090-fa (default 127.0.0.1)")
+    ap.add_argument("--decoder-port", "--readsb-port", dest="readsb_port", type=int, default=30005, metavar="PORT",
+                    help="the decoder's Beast output port (default 30005)")
+    ap.add_argument("--decoder-name", metavar="NAME",
+                    help="the decoder's name on the page and in the log (default: the one found running, "
+                         "readsb or dump1090-fa; \"decoder\" if none is found or it runs on another computer)")
     ap.add_argument("--faup-cmd", help="faup1090 command to run (default: copy PiAware's)")
     ap.add_argument("--uat-host", default="127.0.0.1", help="dump978-fa host, for 978 MHz (default 127.0.0.1)")
     ap.add_argument("--uat-port", type=int, default=30978, help="dump978-fa raw output port (default 30978)")
@@ -5580,21 +5841,31 @@ def main():
     ap.add_argument("--keep-daily-days", type=int, default=0,
                     help="days of daily rows to keep, in daily.csv and uat_daily.csv (default 0 = keep everything)")
     ap.add_argument("--name", help="site name at the start of the page title (default: this computer's hostname)")
-    ap.add_argument("--peer", help="another fa-funnel page to compare with, e.g. http://otherbox:8091")
+    ap.add_argument("--peer", action="append", metavar="URL",
+                    help="another fa-funnel page to compare with, e.g. http://otherbox:8091; repeat for more, "
+                         "or list them in the peers file; the page's Compare with menu picks one")
+    ap.add_argument("--peers-file", default=PEERS_FILE, metavar="PATH",
+                    help="comparison sites, one per line as a URL and an optional name; read again when it "
+                         "changes (default: %(default)s; none to ignore it)")
     ap.add_argument("--note", help="add a note to the charts and exit, e.g. --note \"switched to stream1090\"")
     ap.add_argument("--at", help="time for --note, in UTC: 2026-12-04T14:00Z or 14:00 (default now)")
     ap.add_argument("--check", type=int, metavar="SECONDS",
-                    help="watch readsb and a faup1090 copy for SECONDS, print what was seen (1090 MHz only), and exit")
+                    help="watch the decoder and a faup1090 copy for SECONDS, print what was seen (1090 MHz only), and exit")
     ap.add_argument("--capture", nargs=2, metavar=("SECONDS", "FILE"),
-                    help="record readsb's Beast output to FILE for SECONDS, starting on the next whole minute, and exit")
+                    help="record the decoder's Beast output to FILE for SECONDS, starting on the next whole minute, and exit")
     ap.add_argument("--compare", nargs=2, metavar=("FILE_A", "FILE_B"),
                     help="compare two --capture files of the same air, frame by frame, and exit")
     ap.add_argument("--labels", metavar="A,B", help="names for the two files in --compare (default: the file names)")
-    ap.add_argument("--aircraft-json", default="/run/readsb/aircraft.json", metavar="PATH",
-                    help="readsb's aircraft.json, for --check's messages per aircraft (default: %(default)s)")
+    ap.add_argument("--aircraft-json", metavar="PATH",
+                    help="the decoder's aircraft.json, for --check's messages per aircraft (default: the running "
+                         "decoder's, /run/readsb/aircraft.json or /run/dump1090-fa/aircraft.json)")
     ap.add_argument("--period", type=int, default=3600, help=argparse.SUPPRESS)       # testing only
     ap.add_argument("--day-factor", type=int, default=24, help=argparse.SUPPRESS)     # testing only
     args = ap.parse_args()
+
+    SOURCE["host"] = args.readsb_host
+    SOURCE["override"] = (args.decoder_name or "").strip() or None
+    update_source()
 
     if args.capture:
         sys.exit(run_capture(args.readsb_host, args.readsb_port, max(5, int(args.capture[0])), args.capture[1]))
@@ -5618,8 +5889,10 @@ def main():
         print(f"note added to {os.path.join(args.state_dir, 'notes.csv')}")
         return
 
+    peers = Peers(args.peer, None if args.peers_file == "none" else args.peers_file, args.name)
+    peers.list()                                 # reads the file now, so its sites are in the log
     col = Collector(args.state_dir, args.period, args.period * args.day_factor,
-                    max(0, args.keep_days), max(0, args.keep_daily_days), args.peer, args.name)
+                    max(0, args.keep_days), max(0, args.keep_daily_days), peers, args.name)
     col.event(start_event(args.state_dir), quiet_for=0)
     col.decoder_watch = DecoderWatch(col)
     col978 = None
@@ -5647,7 +5920,7 @@ def main():
                                  make_handler(col, args.state_dir, col978, mlog, airspy, health))
     server.daemon_threads = True
     workers = [
-        threading.Thread(target=resilient(readsb_worker, "readsb reader", stop),
+        threading.Thread(target=resilient(readsb_worker, "decoder reader", stop),
                          args=(col, args.readsb_host, args.readsb_port, stop), daemon=True),
         threading.Thread(target=resilient(faup_worker, "faup1090 reader", stop), args=(col, args.faup_cmd, stop), daemon=True),
         threading.Thread(target=ticker, args=(cols, stop, col.decoder_watch), daemon=True),
