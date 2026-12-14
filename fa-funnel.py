@@ -76,7 +76,7 @@ from array import array
 from collections import Counter, OrderedDict, deque
 from urllib.parse import urlsplit
 
-VERSION = "1.0.37"                               # shown on the page, in the log and by --version
+VERSION = "1.0.38"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -2848,7 +2848,7 @@ tr.fresh td{animation:fresh 3s ease-out}
 <p class="note2">Rates over the latest 10 seconds (numerical values); the trendlines show the last 10 minutes. Updates every 10 seconds.</p>
 <div class="livegrid" id="live"></div>
 <div id="health-wrap" hidden><h3 class="h3gap">Airspy health (firmware counters)</h3>
-<p class="note2" id="health-note">Counted by the Airspy itself (custom Airspy R2 firmware, read by airspy_stats), in blocks of samples. Lost: never sent to the computer. Corrupted: sent after being overwritten. Late: sent while being overwritten. Hot: a sample within 3 dB of full scale (tuner overload). Clip: a sample at the ADC's limits. Stall restarts: the stream stopped and the firmware restarted it (should stay 0). Noise / busiest 1%: levels the firmware measures at the ADC: the noise level (the quietest 10% of the time, which leaves out aircraft) and the level reached in the busiest 1% of the time (aircraft). Busiest 1% above noise: the gap between the two, in dB. Noise above Airspy's own: how far the antenna side (sky, LNA, cable and any interference) lifts the noise level over the Airspy's own noise, measured once with a 50-ohm terminator in place of the antenna. Airspy's cost: the sensitivity the Airspy's own noise costs, which shrinks as that gap grows. On a healthy Airspy every loss and error count stays at 0, starts and stops included; firmware before patches 0009 and 0010 also counted a few lost blocks and a clip around a decoder start or stop.</p>
+<p class="note2" id="health-note">Counted by the Airspy itself (custom Airspy R2 firmware, read by airspy_stats), in blocks of samples. Lost: never sent to the computer. Corrupted: sent after being overwritten. Late: sent while being overwritten. Hot: a sample within 3 dB of full scale (tuner overload). Clip: a sample at the ADC's limits. Stall restarts: the stream stopped and the firmware restarted it (should stay 0). Noise / busiest 1%: levels the firmware measures at the ADC: the noise level (the quietest 10% of the time, which leaves out aircraft) and the level reached in the busiest 1% of the time (aircraft). Busiest 1% above noise: the gap between the two, in dB. Noise above Airspy's own: how far the antenna side (sky, LNA, cable and any interference) lifts the noise level over the Airspy's own noise, measured once with a 50-ohm terminator in place of the antenna. Airspy's cost: the sensitivity the Airspy's own noise costs, which shrinks as that gap grows; a range, because the terminator adds room-temperature noise of its own: the low end assumes the Airspy's specified 3.5 dB noise figure, the high end counts all of the terminated noise as the Airspy's, the most it can cost. On a healthy Airspy every loss and error count stays at 0, starts and stops included; firmware before patches 0009 and 0010 also counted a few lost blocks and a clip around a decoder start or stop.</p>
 <p class="note2" id="health-sites"></p>
 <p class="note2" id="health-ref" hidden></p>
 <div class="tablewrap"><table id="health"></table></div></div>
@@ -3242,7 +3242,7 @@ const make1090=()=>({
       series:[{name:"noise level",color:"--s1",values:val(r=>r.rf_floor_dbfs)}]}))(val(r=>r))],
     ["c-snr",(rr=>({title:"Signal and noise in dB",desc:"Busiest 1% above noise: how far the busiest 1% of the hour (mostly aircraft) rises above the noise level. Noise above the Airspy's own: how far the antenna side (sky, LNA, cable and any interference) lifts the noise level over the Airspy's own noise, from a reference measured once with a 50-ohm terminator (sudo fa-funnel --rf-reference measure). The bigger that gap, the less the Airspy itself costs in sensitivity; a rise in it with no change of gain means more noise arriving from the antenna side",fmt:v=>v.toFixed(1)+" dB",
       empty:"No complete hours with RF levels in this range yet.",
-      extra:i=>{const r=rr[i];if(!r||r.rf_ref_dbfs==null||r.rf_floor_dbfs==null)return null;const c=costDb(r.rf_floor_dbfs-r.rf_ref_dbfs);return c!=null?"the Airspy's own noise costs "+costText(c)+" of sensitivity":null;},
+      extra:i=>{const r=rr[i];if(!r||r.rf_ref_dbfs==null||r.rf_floor_dbfs==null)return null;const c=costText(r.rf_floor_dbfs-r.rf_ref_dbfs);return c!=null?"the Airspy's own noise costs "+c+" of sensitivity":null;},
       series:[{name:"busiest 1% above noise",color:"--s1",values:val(r=>r.rf_top_dbfs!=null&&r.rf_floor_dbfs!=null?r.rf_top_dbfs-r.rf_floor_dbfs:null)}]
         .concat(rr.some(r=>r&&r.rf_ref_dbfs!=null)?[{name:"noise above the Airspy's own",color:"--s3",values:val(r=>r.rf_ref_dbfs!=null&&r.rf_floor_dbfs!=null?r.rf_floor_dbfs-r.rf_ref_dbfs:null)}]:[])}))(val(r=>r))]],
   compare:[
@@ -3427,8 +3427,13 @@ function healthChip(hl){
 }
 function durText(s){s=Math.max(0,Math.round(s));return s>=86400?Math.floor(s/86400)+"d "+Math.floor(s%86400/3600)+"h":s>=3600?Math.floor(s/3600)+"h "+two(Math.floor(s%3600/60))+"m":s>=60?Math.floor(s/60)+"m "+two(s%60)+"s":s+" s";}
 /* the sensitivity the Airspy's own noise costs, with the noise level `a` dB above it */
-function costDb(a){return a==null||!(a>0)?null:-10*Math.log10(1-Math.pow(10,-a/10));}
-function costText(c){return c<1?c.toFixed(2)+" dB":c.toFixed(1)+" dB";}
+/* the sensitivity the Airspy's own noise costs with the noise level `a` dB above the terminated
+   level, for noise figure nf in dB; without nf, the most it can cost (all terminated noise the
+   Airspy's). The page shows the range from the Airspy's specified 3.5 dB noise figure up. */
+const SPEC_NF=3.5;
+function costDb(a,nf){if(a==null||!(a>0))return null;const g=Math.pow(10,a/10);if(nf==null)return -10*Math.log10(1-1/g);const F=Math.pow(10,nf/10);return 10*Math.log10(F*g/(F*(g-1)+1));}
+function costNum(c){return c<1?c.toFixed(2):c.toFixed(1);}
+function costText(a){const hi=costDb(a);return hi==null?null:costNum(costDb(a,SPEC_NF))+"–"+costNum(hi)+" dB";}
 function refApplies(ref,d){return !!ref&&ref.valid&&ref.dbfs!=null&&!ref.measuring&&(!ref.serial||!d.serial||ref.serial===d.serial);}
 function refText(site,ref,hasRf){
   if(!ref)return hasRf?site+": no receiver reference yet. With a 50-ohm terminator to hand, run sudo fa-funnel --rf-reference measure there.":"";
@@ -3477,10 +3482,10 @@ function renderHealth(){
     ["FIFO / DMA errors","",r=>z(r.c.fifo)+" / "+z(r.c.dma_errors)],
     ["Stream starts","",r=>z(r.c.stream_starts)],
     ["Stall restarts","",r=>z(r.c.stall_restarts)],
-    ["Noise / busiest 1%","",r=>r.rf&&r.rf.floor_dbfs!=null?r.rf.floor_dbfs.toFixed(1)+" / "+r.rf.top_dbfs.toFixed(1)+" dBFS":"–"],
+    ["Noise / busiest 1%, dBFS","",r=>r.rf&&r.rf.floor_dbfs!=null?r.rf.floor_dbfs.toFixed(1)+" / "+r.rf.top_dbfs.toFixed(1):"–"],
     ["Busiest 1% above noise","",r=>r.rf&&r.rf.floor_dbfs!=null&&r.rf.top_dbfs!=null?(r.rf.top_dbfs-r.rf.floor_dbfs).toFixed(1)+" dB":"–"],
     ["Noise above Airspy's own","",r=>!r.ref||!r.rf||r.rf.floor_dbfs==null?"–":(r.rf.floor_dbfs-r.ref.dbfs).toFixed(1)+" dB"],
-    ["Airspy's cost","",r=>{if(!r.ref||!r.rf||r.rf.floor_dbfs==null)return "–";const c=costDb(r.rf.floor_dbfs-r.ref.dbfs);return c==null?"–":costText(c);}]],
+    ["Airspy's cost, dB","",r=>{if(!r.ref||!r.rf||r.rf.floor_dbfs==null)return "–";const c=costText(r.rf.floor_dbfs-r.ref.dbfs);return c==null?"–":c.replace(" dB","");}]],
     rows,r=>r.who+" · "+r.win,"No counters yet");
 }
 function renderLive(){
@@ -4626,13 +4631,46 @@ RF_REF_FILE = "rf_reference.json"
 RF_MEASURING_FILE = "rf_reference.measuring"
 
 
-def receiver_cost_db(above):
+# The Airspy R2's specified noise figure, which Airspy gives for 42 to 1002 MHz; at 1090 MHz it is
+# likely higher. It sets the low end of the cost range.
+AIRSPY_SPEC_NF_DB = 3.5
+
+
+def receiver_cost_db(above, nf_db=None):
     """The sensitivity the receiver's own noise costs, in dB, when the noise level sits `above`
-    dB over the receiver's own (terminated) noise level: 10·log10(total / (total − own)).
-    15 dB above costs about 0.1 dB, 10 dB about 0.5 dB, 6 dB about 1.3 dB."""
+    dB over the terminated noise level. The terminated level is the receiver's added noise plus
+    the terminator's own room-temperature noise, which a perfect receiver would see too, so the
+    answer depends on the receiver's noise figure F: 10·log10(F·g / (F·(g − 1) + 1)), with g the
+    gap as a ratio. Without nf_db, all of the terminated noise counts as the receiver's (F
+    unbounded): 10·log10(g / (g − 1)), the most it can cost. A 10 dB gap costs 0.25 to 0.46 dB,
+    6 dB costs 0.65 to 1.3 dB, 1 dB costs 2.5 to 6.9 dB (3.5 dB noise figure to unbounded)."""
     if above is None or above <= 0:
         return None
-    return -10 * math.log10(1 - 10 ** (-above / 10))
+    g = 10 ** (above / 10)
+    if nf_db is None:
+        return -10 * math.log10(1 - 1 / g)
+    f = 10 ** (nf_db / 10)
+    return 10 * math.log10(f * g / (f * (g - 1) + 1))
+
+
+def receiver_cost_text(above):
+    """The cost as a range, "1.1 to 2.2 dB": from the Airspy's specified noise figure up to the
+    most it can cost. None without a positive gap."""
+    hi = receiver_cost_db(above)
+    if hi is None:
+        return None
+    lo = receiver_cost_db(above, AIRSPY_SPEC_NF_DB)
+    num = lambda c: f"{c:.2f}" if c < 1 else f"{c:.1f}"
+    return f"{num(lo)} to {num(hi)} dB"
+
+
+def gain_is_auto(decoder, gain):
+    """True when the decoder runs automatic gain: "auto" in its gain setting, or airspy_adsb
+    with no -g, whose default is auto. Automatic gain moves the tuner's gain as the input
+    changes, so a terminator reading wouldn't be the Airspy's own noise at a fixed setting."""
+    if gain and "auto" in str(gain).lower():
+        return True
+    return bool(decoder) and str(decoder).startswith("airspy_adsb") and not gain
 
 
 def health_device(hl):
@@ -4722,6 +4760,7 @@ class RfReference:
                                        "time_utc", "spread_db")}
         out["measuring"] = measuring
         why = []
+        ref_auto = bool(ref.get("gain")) and gain_is_auto(ref.get("decoder"), ref.get("gain"))
         dev = health_device(hl)
         if dev is not None:
             ser = ref.get("serial")
@@ -4736,8 +4775,12 @@ class RfReference:
             name, gain = decoder_gain(found)
             if name and ref.get("decoder") and name != ref["decoder"]:
                 why.append("taken with " + str(ref["decoder"]))
-            elif gain and ref.get("gain") and gain != ref["gain"]:
+            elif gain_is_auto(name, gain):
+                why.append("the decoder now runs automatic gain")
+            elif gain and ref.get("gain") and gain != ref["gain"] and not ref_auto:
                 why.append("taken at " + str(ref["gain"]))
+        if ref_auto:
+            why.append("taken at automatic gain")
         out["valid"] = not why
         out["why"] = "; ".join(why) or None
         return out
@@ -4795,6 +4838,14 @@ def run_rf_reference(value, state_dir, health_path, proc="/proc", seconds=60,
             append_note(state_dir, "notes.csv", "Receiver reference removed", "note")
             say("Receiver reference removed.")
             return 0
+        if gain_is_auto(name, gain):
+            say(f"{name} runs automatic gain, which changes the tuner's gain as the input changes, so a "
+                "reading with the terminator wouldn't be the Airspy's own noise at your operating gain. "
+                + ("Set a fixed gain such as GAIN=19 in /etc/default/airspy_adsb, restart airspy_adsb and the "
+                   "decoder it feeds, wait a minute, then measure again." if str(name).startswith("airspy_adsb")
+                   else "Set a fixed gain, restart the decoder, wait a minute, then measure again.")
+                + " Nothing saved.")
+            return 1
         got = _rf_interval(health_path) if health_path and health_path.lower() != "none" else None
         if v != "measure":
             try:
@@ -4882,9 +4933,10 @@ def run_rf_reference(value, state_dir, health_path, proc="/proc", seconds=60,
         if spread > 0.5:
             say(f"It moved {spread:.1f} dB between readings; measuring again would firm it up.")
         above = live_floor - floor
-        cost = receiver_cost_db(above)
+        cost = receiver_cost_text(above)
         say(f"Before the terminator, the noise level sat {above:.1f} dB above it"
-            + (f": the Airspy's own noise costs about {cost:.2f} dB of sensitivity." if cost is not None else "."))
+            + (f": the Airspy's own noise costs {cost} of sensitivity (the low end at the Airspy's specified "
+               f"{AIRSPY_SPEC_NF_DB:g} dB noise figure, the high end the most it can cost)." if cost else "."))
         while True:
             ask("Reconnect the antenna cable, then press Enter: ")
             back = collect(clock(), 0.1)
