@@ -1,4 +1,11 @@
-# fa-funnel: what your receiver decodes vs what reaches FlightAware
+# fa-funnel: measure your ADS-B receiver end to end, from what it decodes to what reaches FlightAware
+
+fa-funnel shows whether a change to your receiver makes a difference at FlightAware, not just on your local graphs. It counts the same traffic twice, hour by hour: what your decoder (readsb or dump1090-fa) decodes, and what PiAware sends to FlightAware, on 1090 MHz and, with dump978-fa, 978 MHz UAT. Around that funnel it adds:
+
+- side-by-side comparison with your other receivers, picked from a menu
+- the running decoder and its settings, with every change marked on the charts
+- MLAT sync and, on an Airspy with the [custom firmware](https://github.com/cnuwer/airspy-r2-firmware-patches), device health and RF noise
+- your own notes and a CSV history in FlightAware's UTC days
 
 This guide describes fa-funnel 1.0.38 (December 14, 2026). The version you run is shown on its page; see Updating from an earlier version.
 
