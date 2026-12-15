@@ -12,7 +12,7 @@ fa-funnel shows whether a change to your receiver makes a difference at FlightAw
   <img src="images/tour-now.png" alt="The top of an fa-funnel page: decoder and FlightAware status chips, the Compare with menu, and live message, position and report rates">
 </picture>
 
-This guide describes fa-funnel 1.0.38 (December 14, 2026). The version you run is shown on its page; see Updating from an earlier version.
+This guide describes fa-funnel 1.0.39 (December 15, 2026). The version you run is shown on its page; see Updating from an earlier version.
 
 fa-funnel is an independent tool for people who feed FlightAware with PiAware. It is not affiliated with or endorsed by FlightAware.
 
@@ -35,7 +35,7 @@ Then open `http://<receiver>:8091/` in a browser. Options, the two-receiver comp
 
 ## A tour of the page
 
-Each view below is from a live receiver, with the site names replaced. The images follow your light or dark setting.
+Each view below is from a live receiver, with the site names replaced. The images follow your light or dark setting, and so does the page itself. From 1.0.39 a switch at the page's top right picks the other one for your browser, since some trend lines read better in one or the other; switching back to match your device makes the page follow the device again.
 
 **Today so far.** What your decoder heard next to what reached FlightAware, and how each figure compares with yesterday at the same hour.
 

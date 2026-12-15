@@ -76,7 +76,7 @@ from array import array
 from collections import Counter, OrderedDict, deque
 from urllib.parse import urlsplit
 
-VERSION = "1.0.38"                               # shown on the page, in the log and by --version
+VERSION = "1.0.39"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -2694,21 +2694,32 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script>try{const t=localStorage.getItem("fa-funnel-theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t;}catch(e){}</script>
 <title>fa-funnel</title>
 <style>
 :root{color-scheme:light;--stripe:#f3f3f3;--surface:#ffffff;--page:#f9f9f9;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;--border:rgba(11,11,11,.10);
 --s1:#257de0;--s2:#f47230;--s3:#00b894;--site:#6a4ce2;--peer:#f2a600;--mlat:#ee7fac;--good:#0aac23;--bad:#dc3c3d;
 --r1:#cce3fd;--r2:#9dc8f7;--r3:#6aabf1;--r4:#338ced;--r5:#2370cd;--r6:#1757ac;--r7:#0e3d7e}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--stripe:#222222;--surface:#191919;--page:#0b0b0b;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--border:rgba(255,255,255,.10);
+/* dark: with the device's dark setting unless the viewer picked light, or when they picked dark */
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--stripe:#222222;--surface:#191919;--page:#0b0b0b;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--border:rgba(255,255,255,.10);
 --s1:#338ced;--s2:#e76624;--s3:#00a888;--site:#9887ef;--peer:#d28e05;--mlat:#e24d8b;
 --r1:#0e3d7e;--r2:#1757ac;--r3:#2370cd;--r4:#338ced;--r5:#519ced;--r6:#84b9f3;--r7:#cce3fd}}
+:root[data-theme=dark]{color-scheme:dark;--stripe:#222222;--surface:#191919;--page:#0b0b0b;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--border:rgba(255,255,255,.10);
+--s1:#338ced;--s2:#e76624;--s3:#00a888;--site:#9887ef;--peer:#d28e05;--mlat:#e24d8b;
+--r1:#0e3d7e;--r2:#1757ac;--r3:#2370cd;--r4:#338ced;--r5:#519ced;--r6:#84b9f3;--r7:#cce3fd}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body{margin:0;background:var(--page);color:var(--ink);font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:1200px;margin:0 auto;padding:24px}
 code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--grid);padding:1px 5px;border-radius:4px}
 a{color:inherit}
-.head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
+.head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;position:relative;padding-right:64px}
+.theme{position:absolute;top:4px;right:0;width:52px;height:28px;padding:0;border:1px solid var(--border);border-radius:14px;background:var(--stripe);cursor:pointer}
+.theme:focus-visible{outline:2px solid var(--s1);outline-offset:2px}
+.theme .knob{position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:var(--ink);color:var(--surface);display:flex;align-items:center;justify-content:center;transition:transform .15s ease}
+.theme[aria-checked=true] .knob{transform:translateX(24px)}
+.theme svg{width:13px;height:13px;display:block}
+@media (prefers-reduced-motion:reduce){.theme .knob{transition:none}}
 .peerpick{display:inline-flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;color:var(--ink2)}
 .band:not([hidden])+.peerpick{margin-left:10px}
 .peerhint code{font-size:11px}
@@ -2841,6 +2852,7 @@ tr.fresh td{animation:fresh 3s ease-out}
 <div class="seg band" id="band" role="group" aria-label="Frequency band" hidden><button type="button" data-b="1090">1090 MHz</button><button type="button" data-b="978">978 MHz UAT</button></div>
 <span class="peerpick" id="peerpick" hidden><label id="peerpick-label">Compare with <select id="peer-select"></select></label><span class="peerhint" id="peer-hint"></span></span></div>
 <div class="chips" id="chips" aria-live="polite"></div>
+<button type="button" class="theme" id="theme" role="switch" aria-checked="false" aria-label="Dark mode"><span class="knob"><svg class="sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="currentColor"/><g stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 1v1.8M8 13.2V15M1 8h1.8M13.2 8H15M3.05 3.05l1.27 1.27M11.68 11.68l1.27 1.27M3.05 12.95l1.27-1.27M11.68 4.32l1.27-1.27"/></g></svg><svg class="moon" viewBox="0 0 16 16" aria-hidden="true" hidden><path d="M13.6 10.4A6 6 0 0 1 5.6 2.4a6 6 0 1 0 8 8z" fill="currentColor"/></svg></span></button>
 </header>
 <p class="note2 decset" id="decset" hidden></p>
 
@@ -4147,6 +4159,27 @@ for(const b of document.querySelectorAll("#band button")){
     if(BAND==="978")loadStations();
   });
 }
+/* ---------- light or dark: the switch at the top right ---------- */
+// The page follows the device's setting. The switch picks the other one for this browser; picking
+// the device's own setting again forgets the pick, so the page follows the device once more.
+function sysDark(){try{return matchMedia("(prefers-color-scheme: dark)").matches;}catch(e){return false;}}
+function isDark(){const t=document.documentElement.dataset.theme;return t?t==="dark":sysDark();}
+function showTheme(){
+  const b=$("theme"),d=isDark(),picked=!!document.documentElement.dataset.theme;
+  b.setAttribute("aria-checked",String(d));
+  b.querySelector(".sun").hidden=d;b.querySelector(".moon").hidden=!d;
+  b.title=(d?"Dark":"Light")+(picked?", chosen in this browser. Switch to match your device to follow its setting again."
+    :", as your device is set. Switch for the other in this browser.");
+}
+$("theme").addEventListener("click",()=>{
+  const want=isDark()?"light":"dark",root=document.documentElement;
+  if((want==="dark")===sysDark()){delete root.dataset.theme;try{localStorage.removeItem("fa-funnel-theme");}catch(e){}}
+  else{root.dataset.theme=want;try{localStorage.setItem("fa-funnel-theme",want);}catch(e){}}
+  showTheme();
+});
+try{matchMedia("(prefers-color-scheme: dark)").addEventListener("change",showTheme);}catch(e){}
+showTheme();
+
 /* ---------- which comparison site: the "Compare with" menu ---------- */
 // The sites come from the server (--peer and /etc/fa-funnel/peers). The pick is kept in this
 // browser and in the address (?peer=name), so a link opens on the same comparison.
