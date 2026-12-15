@@ -7,6 +7,11 @@ fa-funnel shows whether a change to your receiver makes a difference at FlightAw
 - MLAT sync and, on an Airspy with the [custom firmware](https://github.com/cnuwer/airspy-r2-firmware-patches), device health and RF noise
 - your own notes and a CSV history in FlightAware's UTC days
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/tour-now-dark.png">
+  <img src="images/tour-now.png" alt="The top of an fa-funnel page: decoder and FlightAware status chips, the Compare with menu, and live message, position and report rates">
+</picture>
+
 This guide describes fa-funnel 1.0.38 (December 14, 2026). The version you run is shown on its page; see Updating from an earlier version.
 
 fa-funnel is an independent tool for people who feed FlightAware with PiAware. It is not affiliated with or endorsed by FlightAware.
@@ -27,6 +32,66 @@ sudo systemctl enable --now fa-funnel
 Without git, install it with `sudo apt install git`, or download `fa-funnel.py` and `fa-funnel.service` from the [latest release](https://github.com/cnuwer/fa-funnel/releases/latest) and run the four `sudo` lines in the folder that holds them.
 
 Then open `http://<receiver>:8091/` in a browser. Options, the two-receiver comparison, updating and removal are covered under Install, check and remove and Comparing two receivers below.
+
+## A tour of the page
+
+Each view below is from a live receiver, with the site names replaced. The images follow your light or dark setting.
+
+**Today so far.** What your decoder heard next to what reached FlightAware, and how each figure compares with yesterday at the same hour.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/tour-funnel-dark.png">
+  <img src="images/tour-funnel.png" alt="Today so far: what the decoder heard next to what reached FlightAware, with tiles comparing each figure with yesterday at the same hour">
+</picture>
+
+**The hourly charts.** Both sides of the funnel hour by hour, with your notes and the service's events marked where they happened.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/tour-charts-dark.png">
+  <img src="images/tour-charts.png" alt="The six hourly charts: aircraft, Mode S only and no-position aircraft, position messages, reports, track minutes and aircraft reaching FlightAware">
+</picture>
+
+**Daily rhythm.** A week at a glance, one cell per hour, to see whether a change holds at every hour or only some.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/tour-heatmap-dark.png">
+  <img src="images/tour-heatmap.png" alt="A heatmap of the last seven UTC days, one row per day and one cell per hour">
+</picture>
+
+**Two receivers side by side.** Pick the other site from the Compare with menu; the charts show both and the gap between them.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/tour-compare-dark.png">
+  <img src="images/tour-compare.png" alt="Hourly charts comparing two receivers on one antenna, one line per site">
+</picture>
+
+**MLAT sync.** How many nearby receivers yours is synchronized with, hour by hour and against traffic.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/tour-mlat-dark.png">
+  <img src="images/tour-mlat.png" alt="MLAT charts: nearby receivers in sync per hour, and sync against traffic">
+</picture>
+
+**Airspy health.** With the [custom firmware](https://github.com/cnuwer/airspy-r2-firmware-patches), counts read from the Airspy itself: lost and late sample blocks, tuner overload, hardware errors, stream restarts and the RF level at its ADC.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/tour-health-dark.png">
+  <img src="images/tour-health.png" alt="The Airspy health table: lost, late and overloaded sample blocks, hardware errors, stall restarts and RF levels, read from the Airspy itself">
+</picture>
+
+**Signal and noise in dB.** How far aircraft rise above the noise, and how far the noise sits above the Airspy's own, hour by hour.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/tour-rf-dark.png">
+  <img src="images/tour-rf.png" alt="Signal and noise in dB per hour, measured by the Airspy">
+</picture>
+
+**978 MHz UAT.** The same funnel for dump978-fa, one switch away at the top of the page.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/tour-978-dark.png">
+  <img src="images/tour-978.png" alt="The 978 MHz UAT view: live rates and today's funnel for dump978-fa and faup978">
+</picture>
 
 ## Summary for new users
 
