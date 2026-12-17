@@ -76,7 +76,7 @@ from array import array
 from collections import Counter, OrderedDict, deque
 from urllib.parse import urlsplit
 
-VERSION = "1.0.39"                               # shown on the page, in the log and by --version
+VERSION = "1.0.40"                               # shown on the page, in the log and by --version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MLAT_MAGIC = 0xFF004D4C4154                     # timestamp readsb puts on forwarded MLAT results
@@ -2730,7 +2730,27 @@ h3{font-size:14px;font-weight:600;margin:0}
 .h3gap{margin:20px 0 8px}
 .sub,.note2{color:var(--ink2);margin:0 0 14px;font-size:13px}
 .chips{display:flex;gap:8px;flex-wrap:wrap}
-.decset{margin-top:10px}.decset b{color:var(--ink)}.decset .dif{color:var(--ink);font-weight:600;text-decoration:underline dotted}
+.decset{margin:10px 0 14px;font-size:13px;color:var(--ink2)}
+.decset summary{cursor:pointer;padding:2px 0}
+.decset summary b{color:var(--ink);font-weight:600;margin-right:8px}
+.decset summary .nm{color:var(--ink)}
+.decset summary .key{margin:0 5px 0 2px}
+.decset .dif{color:var(--ink);font-weight:600;text-decoration:underline dotted;text-underline-offset:3px}
+.dscards{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px;max-width:780px;align-items:start}
+.dscard{background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.dscard .hd{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:9px 14px;border-bottom:1px solid var(--grid)}
+.dscard.own .hd{background:color-mix(in srgb,var(--site) 11%,var(--surface))}
+.dscard.peer .hd{background:color-mix(in srgb,var(--peer) 14%,var(--surface))}
+.dscard .hd b{color:var(--ink);font-size:14px}
+.dscard .hd .key{margin:0}
+.dscard .pill{font-size:12px;padding:1px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--ink)}
+.dscard .up{margin-left:auto;font-size:12px;white-space:nowrap}
+.dscard .kv{display:grid;grid-template-columns:auto 1fr;padding:0 14px 4px}
+.dscard .kv div{padding:6px 0;border-top:1px solid var(--grid)}
+.dscard .kv div:nth-child(1),.dscard .kv div:nth-child(2){border-top:none}
+.dscard .kv .k{padding-right:18px}.dscard .kv .v{color:var(--ink);text-align:right}
+.dslegend{font-size:12px;margin-top:6px}
+@media (max-width:640px){.dscards{grid-template-columns:1fr}}
 .chip{display:inline-flex;align-items:center;gap:6px;background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:4px 12px;font-size:13px}
 .chip .ic{font-weight:700}
 .chip.ok .ic{color:var(--good)}
@@ -2854,7 +2874,7 @@ tr.fresh td{animation:fresh 3s ease-out}
 <div class="chips" id="chips" aria-live="polite"></div>
 <button type="button" class="theme" id="theme" role="switch" aria-checked="false" aria-label="Dark mode"><span class="knob"><svg class="sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="currentColor"/><g stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 1v1.8M8 13.2V15M1 8h1.8M13.2 8H15M3.05 3.05l1.27 1.27M11.68 11.68l1.27 1.27M3.05 12.95l1.27-1.27M11.68 4.32l1.27-1.27"/></g></svg><svg class="moon" viewBox="0 0 16 16" aria-hidden="true" hidden><path d="M13.6 10.4A6 6 0 0 1 5.6 2.4a6 6 0 1 0 8 8z" fill="currentColor"/></svg></span></button>
 </header>
-<p class="note2 decset" id="decset" hidden></p>
+<details class="decset" id="decset" hidden><summary id="decset-sum"></summary><div class="dscards" id="decset-cards"></div><div class="dslegend" id="decset-legend" hidden><span class="dif">Underlined</span> = differs from the other site</div></details>
 
 <h2>Right now</h2>
 <p class="note2">Rates over the latest 10 seconds (numerical values); the trendlines show the last 10 minutes. Updates every 10 seconds.</p>
@@ -3363,37 +3383,88 @@ const CFG={
 };
 
 /* ---------- decoder settings, this site and the comparison site ---------- */
+// A card per site (violet this site, orange the comparison site, as in the charts), from 1.0.40.
+// The server sends each setting as a short text ("gain 19", "DX mode"); the page turns it into a
+// label and a value, so a comparison site on an older fa-funnel shows the same way.
 let DSKEY="";
+const DSORDER=["Gain","Sensitivity gain","Sample rate","IQ FIR filter","Preamble filter","Max preamble filter","Non-CRC preamble filter","CPU target","Error correction (FEC)","Whitelist threshold","DX mode","Verbatim output","Packed samples","IF bandwidth","RSSI","Ignored DFs","Bias tee","Frequency","Timeout"];
+function dsItem(t){
+  let m;
+  const pre=[["sensitivity gain ","Sensitivity gain"],["gain ","Gain"],["non-CRC preamble filter ","Non-CRC preamble filter"],
+    ["max preamble filter ","Max preamble filter"],["preamble filter ","Preamble filter"],["CPU target ","CPU target"],
+    ["whitelist ","Whitelist threshold"],["FEC ","Error correction (FEC)"],["RSSI ","RSSI"],["ignores DF ","Ignored DFs"],
+    ["IF bandwidth ","IF bandwidth"],["timeout ","Timeout"]];
+  for(const [p,label] of pre)if(t.startsWith(p))return[label,t.slice(p.length)];
+  if((m=t.match(/^(\S+) MSPS in, (\S+) MHz out$/)))return["Sample rate",m[1]+" MSPS in → "+m[2]+" MHz out"];
+  if(/^\S+ MSPS$/.test(t))return["Sample rate",t];
+  if(/^\S+ MHz$/.test(t))return["Frequency",t];
+  const on={"DX mode":"DX mode","verbatim":"Verbatim output","packed":"Packed samples","bias tee":"Bias tee"};
+  if(on[t])return[on[t],"On"];
+  if(t==="IQ FIR filter")return["IQ FIR filter","Built-in taps"];
+  if(t==="FIR filter from a file")return["IQ FIR filter","Taps from a file"];
+  if((m=t.match(/^(-\S+) (.+)$/)))return["Option "+m[1],m[2]];
+  if(/^-\S+$/.test(t))return["Option "+t,"Set"];
+  return[t,"Set"];
+}
+function upText(sec){
+  if(!(sec>=0))return"";
+  const mi=Math.floor(sec/60),hr=Math.floor(mi/60),dy=Math.floor(hr/24);
+  return dy?"up "+dy+" d "+(hr%24)+" h":hr?"up "+hr+" h "+(mi%60)+" m":"up "+mi+" m";
+}
 function decSettings(){
   const el=$("decset");
   const own=BAND==="1090"?((LIVE&&LIVE.decoder&&LIVE.decoder.settings)||(DATA&&DATA.decoder_settings)||null):null;
   const peer=BAND==="1090"&&peerUrl()&&PEER&&!PEERERR?(PEER.decoder_settings||null):null;
-  const key=JSON.stringify([BAND,own,peer,DATA&&DATA.site,PEER&&PEER.site]);
-  if(key===DSKEY)return;DSKEY=key;el.textContent="";
+  const key=JSON.stringify([BAND,own,peer,DATA&&DATA.site,PEER&&PEER.site,Math.floor(Date.now()/60000)]);
+  if(key===DSKEY)return;DSKEY=key;
   if(!(own&&own.length)&&!(peer&&peer.length)){el.hidden=true;return;}
   el.hidden=false;
-  el.title="Read from the running decoder's command line, and for stream1090 from its device file; addresses, files and serial numbers are left out. A change that holds for a minute is recorded as an event and marked on the charts.";
-  const flat=l=>JSON.stringify((l||[]).map(d=>[d.name,d.items]));
-  const items=(l,name)=>{const d=(l||[]).find(x=>x.name===name);return d?new Set(d.items):null;};
-  // one site: "eyeinthesky: airspy_adsb, gain 19, 20 MSPS, ..."; items the other site lacks stand out
-  const site=(nm,l,other)=>{
-    h("b",null,nm+": ",el);
-    (l||[]).forEach((d,k)=>{
-      if(k)el.appendChild(document.createTextNode(" + "));
-      const o=items(other,d.name);
-      el.appendChild(document.createTextNode(d.name+(d.items.length?", ":"")));
-      d.items.forEach((t,j)=>{if(j)el.appendChild(document.createTextNode(", "));const diff=o&&!o.has(t);
-        const s=h("span",diff?"dif":null,t,el);if(diff)s.title="Differs from the other site";});
+  const sum=$("decset-sum"),cards=$("decset-cards");
+  sum.textContent="";cards.textContent="";
+  sum.title="Read from the running decoder's command line, and for stream1090 from its device file; addresses, files and serial numbers are left out. A change that holds for a minute is recorded as an event and marked on the charts.";
+  h("b",null,"Decoder settings",sum);
+  const sites=[];
+  if(own&&own.length)sites.push({nm:D().site,l:own,cls:"own",col:"--site"});
+  if(peer&&peer.length)sites.push({nm:PEER.site,l:peer,cls:"peer",col:"--peer"});
+  const keyEl=(col,parent)=>{const k=h("span","key",null,parent);k.style.background="var("+col+")";return k;};
+  sites.forEach((st,i)=>{
+    if(i)sum.appendChild(document.createTextNode(" · "));
+    keyEl(st.col,sum);h("span","nm",st.nm,sum);
+    sum.appendChild(document.createTextNode(" "+st.l.map(d=>d.name).join(" + ")));
+  });
+  // label -> value for each site; a label two decoders of one site share shows both values
+  const maps=sites.map(st=>{const mp=new Map();st.l.forEach(d=>d.items.forEach(t=>{const [k,v]=dsItem(t);mp.set(k,mp.has(k)?mp.get(k)+" / "+v:v);}));return mp;});
+  // with the same decoder on both sites, a setting only one of them has is a difference too
+  const sameDec=sites.length===2&&sites[0].l.map(d=>d.name).join()===sites[1].l.map(d=>d.name).join();
+  const rank=k=>{const r=DSORDER.indexOf(k);return r<0?DSORDER.length:r;};
+  let anyDif=false;
+  sites.forEach((st,i)=>{
+    const card=h("div","dscard "+st.cls,null,cards),hd=h("div","hd",null,card);
+    keyEl(st.col,hd);h("b",null,st.nm,hd);
+    st.l.forEach(d=>h("span","pill",d.name,hd));
+    const t0=Math.min(...st.l.map(d=>d.started>0?d.started:Infinity));
+    if(isFinite(t0)){
+      const u=h("span","up",upText(Date.now()/1000-t0),hd);
+      u.title="How long "+st.l.map(d=>d.name).join(" + ")+" has been running: since "+new Date(t0*1000).toLocaleString()+". A restart of the decoder starts it again.";
+    }
+    const grid=h("div","kv",null,card),mp=maps[i],other=sites.length===2?maps[1-i]:null;
+    [...mp.keys()].map((k,j)=>[k,j]).sort((a,b)=>rank(a[0])-rank(b[0])||a[1]-b[1]).forEach(([k])=>{
+      const v=mp.get(k);
+      h("div","k",k,grid);
+      const cell=h("div","v",null,grid);
+      const dif=!!other&&(other.has(k)?other.get(k)!==v:sameDec);
+      const sp=h("span",dif?"dif":null,v,cell);
+      if(dif){sp.title="Differs from the other site";anyDif=true;}
     });
-  };
-  el.appendChild(document.createTextNode("Decoder settings · "));
-  if(own&&own.length)site(D().site,own,peer);
-  if(peer&&peer.length){
-    el.appendChild(document.createTextNode(" · "));
-    if(own&&own.length&&flat(own)===flat(peer)){h("b",null,PEER.site+": ",el);el.appendChild(document.createTextNode("the same"));}
-    else site(PEER.site,peer,own);
-  }
+    if(!mp.size)h("div","k","No settings read",grid);
+  });
+  $("decset-legend").hidden=!anyDif;
 }
+(function(){
+  const el=$("decset");
+  try{if(localStorage.getItem("fa-funnel-decset")==="open")el.open=true;}catch(e){}
+  el.addEventListener("toggle",()=>{try{localStorage.setItem("fa-funnel-decset",el.open?"open":"closed");}catch(e){}});
+})();
 
 /* ---------- status chips ---------- */
 let CHIPKEY="";
@@ -4356,8 +4427,22 @@ def stream1090_settings(args):
     return out
 
 
-def decoder_settings(proc="/proc"):
-    """{decoder: [(key, text), ...]} for each known decoder running: airspy_adsb, stream1090."""
+def process_started(pid, proc="/proc"):
+    """When a process started, as a Unix time, from its stat line and the boot time; None if unknown."""
+    try:
+        with open(os.path.join(proc, str(pid), "stat")) as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        ticks = int(fields[19])                 # field 22, starttime, counted from after the name
+        with open(os.path.join(proc, "stat")) as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def decoder_settings(proc="/proc", started=None):
+    """{decoder: [(key, text), ...]} for each known decoder running: airspy_adsb, stream1090.
+    With a dict for `started`, also fills in when each of them started (Unix time), from 1.0.40."""
     found = {}
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
@@ -4375,6 +4460,8 @@ def decoder_settings(proc="/proc"):
             if not argv or not os.path.basename(argv[0]).startswith(name):
                 continue                        # a shell or wrapper that only names it
             found[name] = (airspy_adsb_settings if name == "airspy_adsb" else stream1090_settings)(argv[1:])
+            if started is not None:
+                started[name] = process_started(pid, proc)
         except (OSError, UnicodeDecodeError):
             continue                            # the process ended while we looked
     return found
@@ -4497,9 +4584,13 @@ class DecoderWatch:
         """Shows the running decoder's settings, and records an event when they change and the
         new ones hold for a minute: each decoder is compared with its own last settings, so a
         switch back from stream1090 with a different gain is marked too."""
-        found = decoder_settings(self.proc)
+        started = {}
+        found = decoder_settings(self.proc, started)
         self.found = found                      # for the receiver reference's gain check, from 1.0.35
-        self.settings = [{"name": n, "items": [t for _, t in kv]} for n, kv in sorted(found.items())]
+        # "started" (Unix time) gives the page each decoder's uptime, from 1.0.40
+        self.settings = [{"name": n, "items": [t for _, t in kv],
+                          "started": int(started[n]) if started.get(n) else None}
+                         for n, kv in sorted(found.items())]
         path = os.path.join(self.col.state_dir, self.SETTINGS_FILE)
         if self.saved is None:
             try:
